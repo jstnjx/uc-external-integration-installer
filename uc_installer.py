@@ -1665,6 +1665,7 @@ def _find_repo_dockerfile(app_dir: Path, entry: dict[str, Any] | None = None) ->
 def _docker_build(client, app_dir: Path, dockerfile: str, tag: str, job: Job) -> None:
     for chunk in client.api.build(
         path=str(app_dir), dockerfile=dockerfile, tag=tag, rm=True, pull=True, decode=True,
+        network_mode="host",
     ):
         if "stream" in chunk:
             text = chunk["stream"].strip()
@@ -2425,7 +2426,8 @@ def do_install_archive(data: bytes, filename: str, job: Job):
             client = get_docker()
             build_kwargs = {"platform": plat} if plat else {}
             for chunk in client.api.build(path=str(app_dir), dockerfile="Dockerfile.external",
-                                          tag=tag, rm=True, pull=True, decode=True, **build_kwargs):
+                                          tag=tag, rm=True, pull=True, decode=True,
+                                          network_mode="host", **build_kwargs):
                 if "stream" in chunk:
                     t = chunk["stream"].strip()
                     if t:
