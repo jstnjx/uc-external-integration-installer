@@ -887,6 +887,13 @@ def resolve_integration_entry(integration_id: str) -> dict[str, Any] | None:
     return registry_entry or installed_entry(integration_id)
 
 
+def runtime_entry_for_record(rec: dict[str, Any]) -> dict[str, Any]:
+    saved = entry_from_record(rec)
+    if external_runtime_profile(saved).get("isolated_identity"):
+        return saved
+    return resolve_integration_entry(rec.get("integration_id", rec.get("id"))) or saved
+
+
 def is_installable(entry: dict[str, Any]) -> bool:
     repo = (entry.get("repository") or "").strip()
     if not repo or not repo.startswith(("http://", "https://")):
@@ -1768,11 +1775,11 @@ def serialize_allocation(fn):
 
 
 def new_job(kind: str, integration_id: str, port: int | None = None) -> Job:
-    if kind != "migration" and _migration_lock.locked():
-        raise HTTPException(409, "Remote migration in progress")
     job = Job(kind, integration_id)
     job.port = port
     with _jobs_lock:
+        if kind != "migration" and _migration_lock.locked():
+            raise HTTPException(409, "Remote migration in progress")
         if any(j.integration_id == integration_id and j.status == "running" for j in JOBS.values()):
             raise HTTPException(409, "An operation is already running for this instance")
         JOBS[job.id] = job
@@ -2579,7 +2586,7 @@ def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], jo
     try:
         job.stage(20, "Reconfiguring runtime")
         integration_id = rec.get("integration_id", rec["id"])
-        entry = resolve_integration_entry(integration_id) or entry_from_record(rec)
+        entry = runtime_entry_for_record(rec)
         image = rec.get("image") or image_from_repo(rec.get("repository", ""))
         source = rec.get("source", "ghcr")
         entrypoint = rec.get("entrypoint") or None
@@ -2594,7 +2601,7 @@ def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], jo
 def do_rebuild(rec: dict[str, Any], job: Job, version: str | None = None):
     """Force a fresh pull/build of an existing instance."""
     integration_id = rec.get("integration_id", rec["id"])
-    entry = resolve_integration_entry(integration_id) or entry_from_record(rec)
+    entry = runtime_entry_for_record(rec)
     if not entry.get("repository"):
         job.finish("error", "ERROR: no source repository is stored for this integration")
         return
@@ -3289,6 +3296,29 @@ def api_custom_repository_install(body: CustomRepositoryInstallBody) -> dict[str
     return {"job_id": job.id, "instance_id": instance_id, "integration_id": integration_id}
 
 
+@app.post("/api/integrations/{integration_id}/migration-target", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_isolated_migration_target(integration_id: str, body: InstallBody):
+    original = resolve_integration_entry(integration_id)
+    if not original or not is_installable(original):
+        raise HTTPException(400, "A buildable integration repository is required")
+    if not docker_available():
+        raise HTTPException(503, "Docker is not available")
+    entry = dict(original)
+    base = re.sub(r"[^A-Za-z0-9_.-]", "-", entry_base_driver_id(original))[:80]
+    driver_id = base + "_external_" + uuid.uuid4().hex[:8]
+    profile = dict(external_runtime_profile(original))
+    profile.update({"driver_id": driver_id, "patch_driver_metadata": True,
+                    "force_source_build": True, "isolated_identity": True})
+    profile["environment"] = {**(profile.get("environment") or {}), "UC_DISABLE_MDNS_PUBLISH": "true"}
+    entry.update({"driver_id": driver_id, "external_runtime": profile, "custom_driver_id_explicit": True})
+    iid, ordinal = next_instance_id(integration_id)
+    port = resolve_port(body.port, instance_id=iid)
+    job = new_job("migration-target", iid, port)
+    threading.Thread(target=do_install, args=(entry, iid, ordinal, port, body.env, job, body.version or "latest", False), daemon=True).start()
+    return {"job_id": job.id, "instance_id": iid, "driver_id": instance_driver_id(driver_id, ordinal)}
+
+
 @app.post("/api/integrations/{integration_id}/install", dependencies=[Depends(require_token)])
 @serialize_allocation
 def api_install(integration_id: str, body: InstallBody) -> dict[str, str]:
@@ -3780,6 +3810,8 @@ def _driver_is_ours(
     """
     if not isinstance(d, dict) or d.get("driver_id") != rec.get("driver_id"):
         return False
+    if str(d.get("driver_type") or "").upper() not in ("", "EXTERNAL"):
+        return False
     url = str(d.get("driver_url") or "")
     if url and expected_url:
         return url == expected_url
@@ -3848,7 +3880,7 @@ def api_registrations() -> dict[str, list[dict[str, Any]]]:
         for iid, rec in state.items():
             expected_url = None
             if advertise:
-                entry = resolve_integration_entry(rec.get("integration_id", iid)) or entry_from_record(rec)
+                entry = runtime_entry_for_record(rec)
                 expected_url = build_driver_payload(
                     entry, rec, advertise, int(rec.get("port") or 0)
                 )["driver_url"]
@@ -3971,11 +4003,13 @@ def api_remotes_drivers(rid: str) -> Any:
 
 @app.post("/api/remotes/{rid}/register", dependencies=[Depends(require_token)])
 def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
+    if _migration_lock.locked():
+        raise HTTPException(409, "Remote migration in progress")
     remote = _get_remote_or_404(rid)
     rec = load_state()["integrations"].get(body.integration_id)
     if rec is None:
         raise HTTPException(404, "Instance is not installed")
-    entry = resolve_integration_entry(rec.get("integration_id", body.integration_id)) or entry_from_record(rec)
+    entry = runtime_entry_for_record(rec)
     port = int(rec.get("port"))
     advertise = body.advertise_ip or remote.get("advertise_ip") or detect_host_ip(remote["host"])
     if not advertise:
@@ -3984,63 +4018,25 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
         )
     payload = build_driver_payload(entry, rec, advertise, port)
 
-    # A registration may already exist with the same driver ID but an obsolete
-    # endpoint, for example the old Home Assistant root URL instead of /ws. A
-    # plain POST returns 409 and leaves that unusable URL untouched, so replace
-    # stale EXTERNAL registrations before creating the corrected one.
-    existing_driver: dict[str, Any] | None = None
+    # Registration must never delete a driver: deletion destroys configured entities.
     try:
-        existing_driver = next(
-            (
-                d for d in remote_all_drivers(remote, timeout=10.0)
-                if isinstance(d, dict) and d.get("driver_id") == payload["driver_id"]
-            ),
-            None,
-        )
-    except Exception:  # noqa: BLE001
-        existing_driver = None
-
+        existing_driver = next((d for d in remote_all_drivers(remote, timeout=10.0)
+                                if isinstance(d, dict) and d.get("driver_id") == payload["driver_id"]), None)
+    except Exception as exc:
+        raise HTTPException(502, "Cannot verify existing Remote registrations") from exc
     replaced_stale = False
     if existing_driver is not None:
-        existing_url = str(existing_driver.get("driver_url") or "")
         existing_type = str(existing_driver.get("driver_type") or "").upper()
-        if existing_url == payload["driver_url"]:
-            if existing_driver.get("version") != payload["version"]:
-                refresh_remote_registrations(rec, rec, entry, None, only_remote=rid)
-            state = existing_driver.get("driver_state") or existing_driver.get("state")
-            with _remote_drivers_lock:
-                _remote_drivers_cache.pop(rid, None)
-            return {
-                "ok": True,
-                "driver_id": payload["driver_id"],
-                "driver_url": payload["driver_url"],
-                "confirmed": True,
-                "driver_state": state,
-                "remote_status": 409,
-                "already_registered": True,
-                "replaced_stale": False,
-            }
-        if not existing_url and existing_type not in ("EXTERNAL", ""):
-            raise HTTPException(
-                409,
-                f"Driver ID {payload['driver_id']} is already used by a {existing_type} driver",
-            )
-        try:
-            delete_response = remote_request(
-                remote, "DELETE", f"/intg/drivers/{payload['driver_id']}", timeout=15.0
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Could not replace stale Remote registration: {exc}")
-        if delete_response.status_code not in (200, 202, 204, 404):
-            raise HTTPException(
-                502,
-                f"Could not replace stale Remote registration: "
-                f"Remote returned {delete_response.status_code}: {(delete_response.text or '')[:300]}",
-            )
-        replaced_stale = True
-        with _remote_drivers_lock:
-            _remote_drivers_cache.pop(rid, None)
-        time.sleep(0.5)
+        existing_url = str(existing_driver.get("driver_url") or "")
+        if existing_type != "EXTERNAL":
+            raise HTTPException(409, "Driver ID belongs to an on-Remote or unidentified driver. Install an isolated migration target.")
+        if existing_url != payload["driver_url"]:
+            raise HTTPException(409, "External driver URL differs. Review and repair the registration in the Remote matrix; no entities were deleted.")
+        if existing_driver.get("version") != payload["version"]:
+            refresh_remote_registrations(rec, rec, entry, None, only_remote=rid)
+        return {"ok": True, "driver_id": payload["driver_id"], "driver_url": payload["driver_url"],
+                "confirmed": True, "driver_state": existing_driver.get("driver_state"),
+                "remote_status": 409, "already_registered": True, "replaced_stale": False}
 
     post_status: int | None = None
     post_text = ""
@@ -4101,8 +4097,49 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
     }
 
 
+class RegistrationRepairBody(BaseModel):
+    confirmed: bool = False
+    observed_url: str
+
+
+@app.post("/api/remotes/{rid}/repair-registration/{iid}", dependencies=[Depends(require_token)])
+def api_repair_registration(rid: str, iid: str, body: RegistrationRepairBody):
+    if _migration_lock.locked():
+        raise HTTPException(409, "Remote migration in progress")
+    if not body.confirmed:
+        raise HTTPException(400, "Explicit confirmation required")
+    remote = _get_remote_or_404(rid)
+    rec = load_state()["integrations"].get(iid)
+    if not rec:
+        raise HTTPException(404, "Instance not installed")
+    advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
+    if not advertise:
+        raise HTTPException(400, "Advertised address unavailable")
+    payload = build_driver_payload(runtime_entry_for_record(rec), rec, advertise, int(rec["port"]))
+    path = "/intg/drivers/" + urllib.parse.quote(payload["driver_id"], safe="")
+    detail = remote_request(remote, "GET", path, timeout=10)
+    detail.raise_for_status()
+    current = detail.json()
+    if str(current.get("driver_type") or "").upper() != "EXTERNAL":
+        raise HTTPException(409, "Only external registrations can be repaired")
+    if str(current.get("driver_url") or "") != body.observed_url:
+        raise HTTPException(409, "Registration changed; refresh the matrix")
+    response = remote_request(remote, "PATCH", path, json_body={"driver_url":payload["driver_url"]}, timeout=15)
+    response.raise_for_status()
+    verified = remote_request(remote, "GET", path, timeout=10)
+    verified.raise_for_status()
+    if verified.json().get("driver_url") != payload["driver_url"]:
+        raise HTTPException(502, "Remote did not confirm the requested URL")
+    with _remote_drivers_lock:
+        _remote_drivers_cache.pop(rid, None)
+    record_event("register", iid, "Repaired external driver URL without deleting entities")
+    return {"ok":True,"driver_url":payload["driver_url"]}
+
+
 @app.delete("/api/remotes/{rid}/drivers/{driver_id}", dependencies=[Depends(require_token)])
 def api_remotes_unregister(rid: str, driver_id: str) -> dict[str, str]:
+    if _migration_lock.locked():
+        raise HTTPException(409, "Remote migration in progress")
     remote = _get_remote_or_404(rid)
     try:
         r = remote_request(remote, "DELETE", f"/intg/drivers/{driver_id}", timeout=15.0)
@@ -4325,7 +4362,7 @@ def api_registration_preflight(rid: str, instance_id: str) -> dict[str, Any]:
     rec = load_state()["integrations"].get(instance_id)
     if not rec:
         raise HTTPException(404, "Instance is not installed")
-    entry = resolve_integration_entry(rec.get("integration_id", instance_id)) or entry_from_record(rec)
+    entry = runtime_entry_for_record(rec)
     advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
     payload = build_driver_payload(entry, rec, advertise or "0.0.0.0", int(rec.get("port") or 0))
     issues: list[dict[str, Any]] = []
@@ -4346,11 +4383,11 @@ def api_registration_preflight(rid: str, instance_id: str) -> dict[str, Any]:
     same_url = next((d for d in drivers if d.get("driver_url") == payload["driver_url"]), None)
     if same_id:
         same_id_url = str(same_id.get("driver_url") or "")
-        if same_id_url and same_id_url != payload["driver_url"]:
+        if str(same_id.get("driver_type") or "").upper() != "EXTERNAL" or same_id_url != payload["driver_url"]:
             issues.append({
                 "code": "driver_url_stale",
-                "severity": "warning",
-                "message": "Driver ID is registered with a different URL; it will be replaced",
+                "severity": "error",
+                "message": "Driver ID conflicts with an existing registration. Use an isolated target or explicitly repair an external URL; no automatic deletion.",
                 "driver": same_id,
             })
         else:
@@ -5717,17 +5754,20 @@ def api_management_matrix():
         try:
             drivers = _migration_list(remote, "/intg/drivers")
             rows = {}
+            repairs = {}
             for iid, rec in state.items():
-                entry = resolve_integration_entry(rec.get("integration_id", iid)) or entry_from_record(rec)
+                entry = runtime_entry_for_record(rec)
                 advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
                 expected = build_driver_payload(entry, rec, advertise, int(rec["port"]))["driver_url"] if advertise else None
                 matches = [d for d in drivers if d.get("driver_id") == rec.get("driver_id")]
                 good = any(_driver_is_ours(d, rec, expected) for d in matches)
                 rows[iid] = "registered" if good else ("conflict" if matches else "unregistered")
+                if not good and expected and len(matches)==1 and str(matches[0].get("driver_type") or "").upper()=="EXTERNAL":
+                    repairs[iid] = {"observed_url":str(matches[0].get("driver_url") or ""),"expected_url":expected}
             owned = {r.get("driver_id") for r in state.values()}
             unknown = [{"driver_id": d.get("driver_id"),"name":d.get("name")} for d in drivers
                        if str(d.get("driver_type")).upper()=="EXTERNAL" and d.get("driver_id") not in owned]
-            columns.append({"id": rid, "name": remote.get("name",rid), "rows":rows,"unmanaged":unknown})
+            columns.append({"id": rid, "name": remote.get("name",rid), "rows":rows,"repairs":repairs,"unmanaged":unknown})
         except Exception:
             columns.append({"id":rid,"name":remote.get("name",rid),"rows":{},"error":"Remote unavailable"})
     return columns

@@ -52,7 +52,7 @@
   }
   window.openMigration = async () => {
     serial++;preview=null;
-    body.innerHTML='<p class="hint">First install and register the external integration on this Remote, finish its setup, and configure its entities. The source stays installed. Keep the Remote awake and idle; backup temporarily interrupts integrations.</p><div class="field"><label>Remote</label><select data-remote>'+option('','Select Remote')+(REMOTES.remotes||[]).map(r=>option(r.id,r.name||r.host)).join('')+'</select></div><div class="field"><label>Source integration</label><select data-source></select></div><div class="field"><label>External integration</label><select data-target></select></div><div class="migration-error" data-error></div><div data-mapping></div><div class="migration-actions"><button class="btn btn-line" data-suggest>Suggest mappings</button><button class="btn btn-line" data-preview>Scan references</button><button class="btn btn-primary" data-apply disabled>Back up and migrate</button></div><div data-result></div><section data-history></section>';
+    body.innerHTML='<p class="hint">First install and register the external integration on this Remote, finish its setup, and configure its entities. The source stays installed. Keep the Remote awake and idle; backup temporarily interrupts integrations.</p><div class="field"><label>Install isolated external target (optional)</label><select data-install-target></select><button class="btn btn-line btn-sm" data-install>Build isolated target</button><p class="hint">Use this when the original and external driver IDs would collide. Requires a source repository with patchable driver metadata.</p></div><div class="field"><label>Remote</label><select data-remote>'+option('','Select Remote')+(REMOTES.remotes||[]).map(r=>option(r.id,r.name||r.host)).join('')+'</select></div><div class="field"><label>Source integration</label><select data-source></select></div><div class="field"><label>External integration</label><select data-target></select></div><div class="migration-error" data-error></div><div data-mapping></div><div class="migration-actions"><button class="btn btn-line" data-suggest>Suggest mappings</button><button class="btn btn-line" data-preview>Scan references</button><button class="btn btn-primary" data-apply disabled>Back up and migrate</button></div><div data-result></div><section data-history></section>';
     body.querySelector('[data-remote]').onchange=()=>{if(remoteId())load();};
     for(const k of ['source','target'])body.querySelector('[data-'+k+']').onchange=()=>{serial++;invalidate();entities();};
     body.querySelector('[data-suggest]').onclick=()=>plan(true);
@@ -66,6 +66,9 @@
         panel.close();followJob(result.job_id,'Remote integration migration');
       }catch(e){err(e);}
     };
+    const installSelect=body.querySelector('[data-install-target]');
+    installSelect.innerHTML=option('','Choose catalog integration')+(REGISTRY.integrations||[]).filter(i=>i.repository).map(i=>option(i.id,name(i.name)||i.id)).join('');
+    body.querySelector('[data-install]').onclick=async()=>{if(!installSelect.value)return err(new Error('Choose a catalog integration.'));if(!confirm('Build a separate external instance with a unique driver ID?'))return;try{const result=await api('/api/integrations/'+encodeURIComponent(installSelect.value)+'/migration-target',{method:'POST',body:JSON.stringify({})});panel.close();followJob(result.job_id,'Install migration target');}catch(e){err(e);}};
     panel.showModal();
     try{
       const history=await api('/api/migrations');
