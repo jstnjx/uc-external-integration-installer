@@ -5,12 +5,12 @@
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>UC External Integration Installer</title>
-<link rel="icon" href="/static/favicon.svg?v=5.9.2" type="image/svg+xml"/>
+<link rel="icon" href="/static/favicon.svg?v=5.9.3-registry-preview" type="image/svg+xml"/>
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..24,100,0,0" rel="stylesheet"/>
-<link rel="stylesheet" href="/static/styles.css?v=5.9.2">
+<link rel="stylesheet" href="/static/styles.css?v=5.9.3-registry-preview">
 </head>
 <body>
 <header class="bar">
@@ -90,6 +90,7 @@
 <button class="btn btn-line" onclick="refreshInstalledData(true)"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> Refresh status</button>
 </div>
 <div class="control-bar installed-controls">
+<div class="view-switch" role="group" aria-label="Installed view"><button class="btn btn-line btn-sm" id="installedListView" onclick="setInstalledLayout('list')" aria-pressed="true"><span class="material-symbols-outlined">view_list</span> List</button><button class="btn btn-line btn-sm" id="installedGridView" onclick="setInstalledLayout('grid')" aria-pressed="false"><span class="material-symbols-outlined">grid_view</span> Grid</button></div>
 <div class="search"><input id="installedSearch" oninput="renderInstalled();saveInstalledView()" placeholder="Search name, ID, driver, port, or repository…"/></div>
 <select class="filter" id="statusFilter" onchange="renderInstalled();saveInstalledView()"><option value="">All container states</option><option value="running">Running</option><option value="stopped">Stopped</option><option value="attention">Needs attention</option></select>
 <select class="filter" id="healthFilter" onchange="renderInstalled();saveInstalledView()"><option value="">All health states</option><option value="healthy">Healthy</option><option value="unhealthy">Unhealthy</option><option value="unknown">Unknown</option></select>
@@ -99,6 +100,7 @@
 </div>
 <div class="bulk-bar" id="bulkBar"><button class="btn btn-line btn-sm" id="selectVisibleBtn" onclick="toggleVisibleInstalledSelection()">Select visible</button><span id="bulkCount">0 selected</span><div class="spacer"></div><button class="btn btn-line btn-sm" onclick="bulkLifecycle('start')">Start</button><button class="btn btn-line btn-sm" onclick="bulkLifecycle('stop')">Stop</button><button class="btn btn-line btn-sm" onclick="bulkLifecycle('restart')">Restart</button><button class="btn btn-line btn-sm" onclick="bulkRegister()">Register</button><button class="btn btn-line btn-sm" onclick="bulkAutoUpdate(true)">Enable auto-update</button><button class="btn btn-line btn-sm" onclick="bulkAutoUpdate(false)">Disable auto-update</button><button class="btn btn-danger btn-sm" onclick="bulkRemove()">Remove</button></div>
 <div class="rows" id="installedRows"></div>
+<dialog id="instanceDetailsDialog" class="instance-details-dialog" aria-labelledby="instanceDetailsTitle"><div class="instance-details-head"><div><h2 id="instanceDetailsTitle"></h2><p id="instanceDetailsSubtitle" class="hint"></p></div><button class="btn btn-line" onclick="document.getElementById('instanceDetailsDialog').close()" aria-label="Close details">Close</button></div><div id="instanceDetailsBody" class="details"></div></dialog>
 </section>
 </div><div class="workspace-panel" data-workspace-panel="true" id="cfgBack">
 <div class="workspace-view">
@@ -300,7 +302,9 @@
 <section class="settings-section" data-settings-tab="general">
 <h3>Integration defaults</h3><div class="hint">Configure the integration port range and registry catalog.</div>
 <div class="field"><label>First integration port</label><input class="mono" id="settingsPort" placeholder="8000"/><div class="hint">New integrations receive ports starting from this value.</div></div>
-<div class="field"><label>Registry URL</label><input class="mono" id="settingsRegistry" placeholder="https://raw.githubusercontent.com/…/registry.json"/></div>
+<div class="field"><label for="settingsRegistry">Registry URL</label><input class="mono" id="settingsRegistry" placeholder="https://unfolded.tools/api/integration_registry"/></div>
+<div class="field"><label for="settingsRegistryKey">unfolded.tools API key <span class="hint">optional</span></label><input id="settingsRegistryKey" type="password" autocomplete="new-password" placeholder="Not configured"/><label class="checkline"><input id="settingsRegistryKeyClear" type="checkbox"/> Remove stored key</label></div>
+<div class="field"><label for="settingsGithubToken">GitHub API token <span class="hint">optional</span></label><input id="settingsGithubToken" type="password" autocomplete="new-password" placeholder="Not configured"/><div class="hint">Used server-side for GitHub release lookups outside the registry and other GitHub API requests. Never returned to the browser.</div><label class="checkline"><input id="settingsGithubTokenClear" type="checkbox"/> Remove stored token</label></div>
 </section>
 <section class="settings-section" data-settings-tab="updates">
 <h3>Installer updates</h3><div class="hint">Choose where installer updates come from and which systemd service is restarted.</div>
@@ -361,7 +365,7 @@
 </div>
 <div class="field">
 <label>Registry URL</label>
-<input class="mono" id="setupRegistry" placeholder="https://raw.githubusercontent.com/…/registry.json"/>
+<input class="mono" id="setupRegistry" placeholder="https://unfolded.tools/api/integration_registry"/>
 <div class="hint">Source of the browsable integration catalog.</div>
 </div>
 <div class="eyebrow" style="margin:16px 0 10px">Updates</div>
@@ -457,16 +461,18 @@
 <aside class="operation-drawer hidden" id="operationDrawer" aria-label="Operations"><button class="operation-head" onclick="toggleOperationDrawer()" aria-expanded="false"><span>Operations</span><span id="operationSummary">No active operations</span><b class="operation-chevron" id="operationChevron"><span class="material-symbols-outlined" aria-hidden="true">expand_more</span></b></button><div class="operation-list" id="operationList"></div></aside>
 <button class="back-to-top" id="backToTop" type="button" aria-label="Back to top" title="Back to top" onclick="scrollToTop()"><span class="material-symbols-outlined" aria-hidden="true">arrow_upward</span></button>
 <div id="toasts"></div>
-<script src="/static/api.js?v=5.9.2"></script>
-<script src="/static/app.js?v=5.9.2"></script>
-<script src="/static/navigation.js?v=5.9.2"></script>
-<script src="/static/dialogs.js?v=5.9.2"></script>
-<script src="/static/logs.js?v=5.9.2"></script>
-<script src="/static/installed.js?v=5.9.2"></script>
-<script src="/static/remotes.js?v=5.9.2"></script>
-<script src="/static/settings.js?v=5.9.2"></script>
-<script src="/static/operations.js?v=5.9.2"></script>
-<script src="/static/enhancements.js?v=5.9.2"></script>
-<script src="/static/health.js?v=5.9.2"></script>
+<script src="/static/api.js?v=5.9.3-registry-preview"></script>
+<script src="/static/app.js?v=5.9.3-registry-preview"></script>
+<script src="/static/navigation.js?v=5.9.3-registry-preview"></script>
+<script src="/static/dialogs.js?v=5.9.3-registry-preview"></script>
+<script src="/static/logs.js?v=5.9.3-registry-preview"></script>
+<script src="/static/installed.js?v=5.9.3-registry-preview"></script>
+<script src="/static/remotes.js?v=5.9.3-registry-preview"></script>
+<script src="/static/settings.js?v=5.9.3-registry-preview"></script>
+<script src="/static/operations.js?v=5.9.3-registry-preview"></script>
+<script src="/static/enhancements.js?v=5.9.3-registry-preview"></script>
+<script src="/static/health.js?v=5.9.3-registry-preview"></script>
+<link rel="stylesheet" href="/static/registry-preview.css?v=1">
+<script src="/static/registry-preview.js?v=1"></script>
 </body>
 </html>

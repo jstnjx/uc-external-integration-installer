@@ -137,7 +137,7 @@ async function loadRegistry(refresh) {
   $('browseCount').textContent = REGISTRY.integrations.length;
   renderBrowse();
 }
-async function refreshRegistry() { toast('Refreshing registry…'); await loadRegistry(true); await loadInstalled(); toast('Registry updated', 'ok'); }
+async function refreshRegistry() { try { await loadRegistry(true); await loadInstalled(); await loadUpdates(); toast('Registry updated', 'ok'); } catch(e) { toast('Registry refresh failed: '+e.message,'bad'); } }
 
 function installedIds() { return new Set(INSTALLED.map(i => i.id)); }
 
@@ -225,8 +225,7 @@ function fmtVer(v) {
 function installedVersionLabel(it, upd = {}) {
   const selected = String((it && it.version) || 'latest');
   if (selected.toLowerCase() !== 'latest') return fmtVer(selected);
-  const resolved = String((upd && upd.latest_version) || '').trim();
-  return resolved ? 'latest · ' + fmtVer(resolved) : 'latest';
+  return 'latest (unverified)';
 }
 function fmtBytes(n) {
   if (n == null) return '—';
@@ -485,6 +484,7 @@ async function loadVersionOptions(integrationId, selected) {
       if (v.tag === (selected || 'latest')) o.selected = true;
       sel.appendChild(o);
     });
+    if (selected && !seen.has(selected)) { const o = document.createElement('option'); o.value=selected; o.textContent=selected+' (installed)'; o.selected=true; sel.appendChild(o); }
     if (!sel.options.length) sel.innerHTML = '<option value="latest">latest</option>';
   } catch (e) { sel.innerHTML = '<option value="latest">latest</option>'; }
 }
@@ -1141,6 +1141,10 @@ async function loadMainSettings() {
     $('settingsProbe').checked = s.health_probe !== false;
     if ($('settingsDevBuilds')) $('settingsDevBuilds').checked = s.dev_builds === true;
     $('settingsToken').value = s.token || '';
+    for (const [id, configured] of [['settingsGithubToken', s.github_token_configured], ['settingsRegistryKey', s.registry_api_key_configured]]) {
+      $(id).value = ''; $(id).placeholder = configured ? 'Saved — enter to replace' : 'Not configured';
+      $(id+'Clear').checked = false;
+    }
     $('settingsRuntime').innerHTML = [
       ['Bind address', (s.bind_host || '0.0.0.0') + ':' + (s.bind_port || 8900)],
       ['Data directory', s.data_dir || '—']
@@ -1158,12 +1162,17 @@ async function saveMainSettings(options = {}) {
   body.health_probe = $('settingsProbe').checked;
   body.dev_builds = $('settingsDevBuilds')?.checked === true;
   body.token = $('settingsToken').value.trim();
+  for (const [id, key] of [['settingsGithubToken','github_token'],['settingsRegistryKey','registry_api_key']]) {
+    if ($(id+'Clear').checked) body[key] = '';
+    else if ($(id).value.trim()) body[key] = $(id).value.trim();
+  }
   try {
     await api('/api/setup', { method:'POST', body:JSON.stringify(body) });
     if (body.token) localStorage.setItem('uc_token', body.token); else localStorage.removeItem('uc_token');
     if (!options.silent) toast('Settings saved', 'ok');
     await loadHealth();
-  } catch (e) { toast('Could not save settings: ' + e.message, 'bad'); }
+    await loadMainSettings();
+  } catch (e) { toast('Could not save settings: ' + e.message, 'bad'); if (options.silent) throw e; }
 }
 const ALERT_LABELS = { install: 'Installs', update: 'Updates available', register: 'Registrations', health: 'Health alerts (unreachable/exited)', remove: 'Removals', maintenance: 'Backup & maintenance', error: 'Errors' };
 async function loadAlertSettings() {
