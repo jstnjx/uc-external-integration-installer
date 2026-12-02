@@ -21,6 +21,7 @@ Configuration (environment variables):
 from __future__ import annotations
 
 import io
+from functools import wraps
 import json
 import os
 import platform
@@ -52,7 +53,7 @@ APP_VERSION = "1.0.12"
 
 REGISTRY_URL = os.environ.get(
     "UC_REGISTRY_URL",
-    "https://raw.githubusercontent.com/JackJPowell/uc-intg-list/refs/heads/main/registry.json",
+    "https://unfolded.tools/api/integration_registry",
 )
 PORT_START = int(os.environ.get("UC_PORT_START", "8000"))
 TOKEN = os.environ.get("UC_INSTALLER_TOKEN", "").strip()
@@ -313,7 +314,7 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 _settings_lock = threading.Lock()
 _settings_cache: dict[str, Any] | None = None
 
-_STR_SETTINGS = ("registry_url", "update_repo", "update_branch", "update_service", "token", "installed_update_ref", "installed_update_type")
+_STR_SETTINGS = ("github_token", "registry_api_key", "registry_url", "update_repo", "update_branch", "update_service", "token", "installed_update_ref", "installed_update_type")
 
 
 def _env_health_probe_default() -> bool:
@@ -325,6 +326,8 @@ def _settings_defaults() -> dict[str, Any]:
         "setup_complete": False,
         "port_start": PORT_START,
         "registry_url": REGISTRY_URL,
+        "github_token": os.environ.get("GITHUB_TOKEN", ""),
+        "registry_api_key": os.environ.get("UC_REGISTRY_API_KEY", ""),
         "update_repo": UPDATE_REPO,
         "update_branch": UPDATE_BRANCH,
         "update_service": SERVICE_UNIT,
@@ -353,6 +356,11 @@ def load_settings() -> dict[str, Any]:
                 data["health_probe"] = bool(saved["health_probe"])
             if "dev_builds" in saved:
                 data["dev_builds"] = bool(saved["dev_builds"])
+            if saved.get("registry_url") == "https://raw.githubusercontent.com/JackJPowell/uc-intg-list/refs/heads/main/registry.json":
+                data["registry_url"] = REGISTRY_URL
+            for secret in ("github_token", "registry_api_key"):
+                if isinstance(saved.get(secret), str):
+                    data[secret] = saved[secret]
             # token may legitimately be cleared back to empty
             if "token" in saved and isinstance(saved["token"], str):
                 data["token"] = saved["token"]
@@ -387,7 +395,12 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
         cur["port_start"] = PORT_START
     cur["setup_complete"] = bool(cur.get("setup_complete", False))
     with _settings_lock:
-        SETTINGS_FILE.write_text(json.dumps(cur, indent=2))
+        tmp = SETTINGS_FILE.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(cur, f, indent=2)
+        tmp.chmod(0o600)
+        tmp.replace(SETTINGS_FILE)
     _settings_cache = cur
     return cur
 
@@ -609,26 +622,48 @@ def build_driver_payload(entry: dict[str, Any], rec: dict[str, Any],
 
 _registry_cache: dict[str, Any] | None = None
 _registry_lock = threading.Lock()
+_registry_fetched = 0.0
+_registry_source = ""
+_registry_error = None
+_REGISTRY_TTL = 300
 
 
 def fetch_registry(force: bool = False) -> dict[str, Any]:
-    global _registry_cache
+    global _registry_cache, _registry_fetched, _registry_source, _registry_error
     with _registry_lock:
-        if _registry_cache is not None and not force:
+        url = registry_url_val()
+        now = time.monotonic()
+        if _registry_cache is not None and _registry_source == url and not force and now - _registry_fetched < _REGISTRY_TTL:
             return _registry_cache
+        headers = {"Accept": "application/json", "Cache-Control": "no-cache"}
+        key = load_settings().get("registry_api_key")
+        if key and urllib.parse.urlparse(url).hostname == "unfolded.tools":
+            headers["X-API-Key"] = key
         try:
-            resp = httpx.get(registry_url_val(), timeout=20.0, follow_redirects=True)
+            resp = httpx.get(url, headers=headers, timeout=20.0, follow_redirects=False)
             resp.raise_for_status()
             data = resp.json()
-            REGISTRY_CACHE.write_text(json.dumps(data))
-        except Exception:
-            if REGISTRY_CACHE.exists():
-                data = json.loads(REGISTRY_CACHE.read_text())
-            else:
+            if not isinstance(data, dict) or not isinstance(data.get("integrations"), list):
+                raise ValueError("Invalid integration registry response")
+            tmp = REGISTRY_CACHE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            tmp.replace(REGISTRY_CACHE)
+            _registry_cache, _registry_source = data, url
+            _registry_error = None
+        except Exception as exc:
+            _registry_error = type(exc).__name__
+            if force:
+                raise HTTPException(502, "Registry refresh failed; retained last known registry") from exc
+            if _registry_cache is None and REGISTRY_CACHE.exists():
+                _registry_cache = json.loads(REGISTRY_CACHE.read_text())
+                _registry_source = url
+            if _registry_cache is None or _registry_source != url:
                 raise
-        _registry_cache = data
-        return data
-
+            # Retry a failed refresh in one minute, not once per request.
+            _registry_fetched = now - _REGISTRY_TTL + 60
+            return _registry_cache
+        _registry_fetched = now
+        return _registry_cache
 
 def find_integration(integration_id: str) -> dict[str, Any] | None:
     data = fetch_registry()
@@ -996,19 +1031,18 @@ def image_candidate_for_entry(entry: dict[str, Any], tag: str = "latest") -> str
 
 _versions_cache: dict[str, dict[str, Any]] = {}
 _versions_lock = threading.Lock()
-_VERSIONS_TTL = 3600  # 1 hour — GitHub's unauthenticated API is rate-limited
+_VERSIONS_TTL = 300  # 1 hour — GitHub's unauthenticated API is rate-limited
 
 
 def _gh(url: str) -> Any:
-    resp = httpx.get(
-        url,
-        headers={"User-Agent": "uc-external-integration-installer",
-                 "Accept": "application/vnd.github+json"},
-        timeout=12.0, follow_redirects=True,
-    )
+    headers = {"User-Agent": "uc-external-integration-installer",
+               "Accept": "application/vnd.github+json"}
+    token = load_settings().get("github_token")
+    if token and urllib.parse.urlparse(url).hostname == "api.github.com":
+        headers["Authorization"] = f"Bearer {token}"
+    resp = httpx.get(url, headers=headers, timeout=12.0, follow_redirects=False)
     resp.raise_for_status()
     return resp.json()
-
 
 def _fetch_repo_versions(owner: str, repo: str) -> list[dict[str, Any]]:
     """Newest-first list of {tag, published_at, prerelease}. Releases, else tags."""
@@ -1028,53 +1062,110 @@ def _fetch_repo_versions(owner: str, repo: str) -> list[dict[str, Any]]:
         return [{"tag": t["name"], "published_at": None, "prerelease": False}
                 for t in tags if t.get("name")]
     except Exception:
+        raise
+
+
+def registry_versions(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    versions = entry.get("versions")
+    if not isinstance(versions, dict):
         return []
+    out = []
+    for channel, pre in (("release", False), ("pre_release", True)):
+        for row in versions.get(channel) or []:
+            if isinstance(row, dict):
+                tag = row.get("tag_name") or row.get("tag") or row.get("version")
+                if tag:
+                    out.append({"tag": str(tag), "published_at": row.get("published_at"),
+                                "prerelease": pre})
+    return sorted(out, key=lambda x: (x.get("published_at") or "", _vkey(x["tag"])), reverse=True)
 
 
 def repo_versions(repo: str) -> list[dict[str, Any]]:
     owner, name = owner_repo(repo)
     if not owner or not name:
         return []
-    key = f"{owner}/{name}"
-    now = time.time()
+    key = f"{owner}/{name}".lower()
+    try:
+        data = fetch_registry()
+        for entry in data.get("integrations", []):
+            eo, en = owner_repo(entry.get("repository") or "")
+            if f"{eo}/{en}".lower() == key:
+                rows = registry_versions(entry)
+                if rows or data.get("versions_complete") is True:
+                    return rows
+                break
+    except Exception:
+        pass
+    now = time.monotonic()
     with _versions_lock:
         cached = _versions_cache.get(key)
         if cached and now - cached["ts"] < _VERSIONS_TTL:
             return cached["items"]
-    items = _fetch_repo_versions(owner, name)
-    with _versions_lock:
+        try:
+            items = _fetch_repo_versions(owner, name)
+        except Exception:
+            return cached["items"] if cached else []
         _versions_cache[key] = {"ts": now, "items": items}
-    return items
+        return items
 
-
-def _vkey(tag: str) -> tuple[int, ...]:
-    nums = re.findall(r"\d+", tag or "")
-    return tuple(int(n) for n in nums[:4]) if nums else (0,)
+def _vkey(tag: str) -> tuple:
+    # Numeric release components, then pre-release stage and number.
+    m = re.search(r"(\d+(?:\.\d+){0,3})(?:[-.]?(alpha|beta|rc|pre|dev)[.-]?(\d*)?)?", tag or "", re.I)
+    if not m:
+        return (0, 0, 0, 0, 0, 0)
+    nums = [int(n) for n in m.group(1).split(".")]
+    stage = {None: 5, "dev": 0, "alpha": 1, "beta": 2, "pre": 3, "rc": 4}
+    return (*((nums + [0]*4)[:4]), stage[m.group(2).lower() if m.group(2) else None], int(m.group(3) or 0))
 
 
 def version_gt(a: str, b: str) -> bool:
     return _vkey(a) > _vkey(b)
 
 
+def update_policy(rec: dict[str, Any]) -> dict[str, Any]:
+    return rec.get("update_policy") or {"mode": "stable" if rec.get("auto_update") else "notify",
+                                        "delay_days": 0, "maintenance_window": ""}
+
+
 def compute_update(rec: dict[str, Any]) -> dict[str, Any]:
-    """Given an installed record, determine if a newer version exists."""
-    repo = rec.get("repository") or ""
     installed = rec.get("version") or "latest"
-    versions = repo_versions(repo)
-    stable = [v for v in versions if not v.get("prerelease")] or versions
-    latest_tag = stable[0]["tag"] if stable else None
+    policy = update_policy(rec)
+    versions = repo_versions(rec.get("repository") or "")
+    candidates = [v for v in versions if policy.get("mode") == "prerelease" or not v.get("prerelease")]
+    latest = max(candidates, key=lambda v: _vkey(v["tag"]), default=None)
+    tag = latest["tag"] if latest else None
+    available = bool(tag and installed != "latest" and version_gt(tag, installed))
+    if tag and installed == "latest":
+        # Legacy floating installs: only update when release publication is newer
+        # than the last successful deployment, never on every scheduler pass.
+        try:
+            available = datetime.fromisoformat(latest["published_at"].replace("Z", "+00:00")) > datetime.fromisoformat((rec.get("updated_at") or rec["installed_at"]).replace("Z", "+00:00"))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            available = False
+    return {"installed_version": installed, "latest_version": tag,
+            "update_available": available, "published_at": latest.get("published_at") if latest else None}
 
-    available = False
-    if latest_tag and installed not in ("latest", "", None):
-        # A specific version is pinned — flag if a newer release exists.
-        # "latest" installs rebuild to newest on demand, so they never "need" an update.
-        available = version_gt(latest_tag, installed)
-    return {
-        "installed_version": installed,
-        "latest_version": latest_tag,
-        "update_available": available,
-    }
 
+def update_due(policy: dict[str, Any], update: dict[str, Any], now: datetime | None = None) -> bool:
+    if policy.get("mode") not in {"stable", "prerelease", "scheduled"} or not update.get("update_available"):
+        return False
+    if policy["mode"] != "scheduled":
+        return True
+    now = now or datetime.now().astimezone()
+    delay = int(policy.get("delay_days") or 0)
+    if delay:
+        try:
+            published = datetime.fromisoformat(update["published_at"].replace("Z", "+00:00"))
+            if (now - published).total_seconds() < delay * 86400:
+                return False
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return False
+    window = policy.get("maintenance_window") or ""
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d", window):
+        return False
+    start, end = window.split("-")
+    clock = now.strftime("%H:%M")
+    return start <= clock < end if start < end else clock >= start or clock < end
 
 # ---------------------------------------------------------------------------
 # Docker layer (lazy — the service still starts without a running daemon)
@@ -1150,6 +1241,13 @@ def _port_free(port: int, exclude: str | None = None) -> bool:
     for iid, rec in load_state()["integrations"].items():
         if iid != exclude and str(rec.get("port")) == str(port):
             return False
+    with _jobs_lock:
+        if any(j.status == "running" and getattr(j, "port", None) == port and j.integration_id != exclude for j in JOBS.values()):
+            return False
+    if exclude:
+        current = load_state()["integrations"].get(exclude, {})
+        if str(current.get("port")) == str(port) and _container_for(exclude) is not None:
+            return True
     return not _host_port_bound(port)
 
 
@@ -1175,7 +1273,9 @@ def resolve_port(requested: int | None, instance_id: str | None = None) -> int:
 def next_instance_id(integration_id: str) -> tuple[str, int]:
     """(instance_id, ordinal) for a NEW instance. First instance reuses the
     integration id (backward compatible); extras get an -iN suffix."""
-    state = load_state()["integrations"]
+    state = dict(load_state()["integrations"])
+    with _jobs_lock:
+        state.update({j.integration_id: {} for j in JOBS.values() if j.status == "running"})
     if integration_id not in state:
         return integration_id, 1
     n = 2
@@ -1523,7 +1623,7 @@ def clone_or_update(repo: str, app_dir: Path, log, ref: str | None = None) -> No
             )
         else:
             log(f"Updating source in {app_dir.name} ...")
-            subprocess.run(["git", "-C", str(app_dir), "pull", "--ff-only"], check=False)
+            subprocess.run(["git", "-C", str(app_dir), "pull", "--ff-only"], check=True)
     else:
         log(f"Cloning {repo} ...")
         app_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1550,9 +1650,18 @@ class Job:
         self.integration_id = integration_id
         self.status = "running"  # running | success | error
         self.lines: list[str] = []
+        self.progress = 0
+        self.phase = "Queued"
+        self.port = None
         self.created = time.time()
         self.updated = time.time()
         self._lock = threading.Lock()
+
+    def stage(self, percent: int, phase: str) -> None:
+        with self._lock:
+            self.progress = max(self.progress, percent)
+            self.phase = phase
+            self.updated = time.time()
 
     def log(self, line: str) -> None:
         with self._lock:
@@ -1563,8 +1672,12 @@ class Job:
     def finish(self, status: str, line: str | None = None) -> None:
         if line:
             self.log(line)
-        self.status = status
-        self.updated = time.time()
+        with self._lock:
+            self.status = status
+            self.phase = "Completed" if status == "success" else "Failed"
+            if status == "success":
+                self.progress = 100
+            self.updated = time.time()
 
     def to_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -1574,6 +1687,8 @@ class Job:
                 "integration_id": self.integration_id,
                 "status": self.status,
                 "lines": list(self.lines),
+                "progress": self.progress,
+                "phase": self.phase,
                 "created": self.created,
                 "updated": self.updated,
             }
@@ -1583,13 +1698,27 @@ JOBS: dict[str, Job] = {}
 _jobs_lock = threading.Lock()
 
 
-def new_job(kind: str, integration_id: str) -> Job:
+_allocation_lock = threading.RLock()
+
+
+def serialize_allocation(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _allocation_lock:
+            return fn(*args, **kwargs)
+    return wrapped
+
+
+def new_job(kind: str, integration_id: str, port: int | None = None) -> Job:
     job = Job(kind, integration_id)
+    job.port = port
     with _jobs_lock:
+        if any(j.integration_id == integration_id and j.status == "running" for j in JOBS.values()):
+            raise HTTPException(409, "An operation is already running for this instance")
         JOBS[job.id] = job
         # keep the map from growing unbounded
         if len(JOBS) > 100:
-            oldest = sorted(JOBS.values(), key=lambda j: j.created)[:-100]
+            oldest = sorted((j for j in JOBS.values() if j.status != "running"), key=lambda j: j.created)[:len(JOBS)-100]
             for j in oldest:
                 JOBS.pop(j.id, None)
     return job
@@ -1607,12 +1736,14 @@ def _pull_image(image: str, job: Job) -> bool:
         last = ""
         for chunk in client.api.pull(*image.rsplit(":", 1), stream=True, decode=True):
             status = chunk.get("status")
+            if chunk.get("error"):
+                raise RuntimeError(chunk["error"])
             if status and status != last:
                 job.log(status)
                 last = status
         job.log(f"Pulled {image}")
         return True
-    except (docker.errors.APIError, docker.errors.NotFound) as exc:
+    except (docker.errors.APIError, docker.errors.NotFound, RuntimeError) as exc:
         job.log(f"No prebuilt image ({exc}). Will build from source.")
         return False
 
@@ -2177,6 +2308,7 @@ def _run_container(
 ):
     integration_id = entry["id"]
     cfg = CONFIG_DIR / instance_id
+    job.stage(65, "Preparing runtime")
     _prepare_config_directory(image, cfg, job)
 
     env = base_environment(port, entrypoint, entry)
@@ -2185,6 +2317,7 @@ def _run_container(
     existing = _container_for(instance_id)
     if existing is not None:
         job.log("Removing previous container ...")
+        existing.stop(timeout=15) if existing.status == "running" else None
         existing.remove(force=True)
 
     base_driver = entry_base_driver_id(entry)
@@ -2202,6 +2335,7 @@ def _run_container(
     if command:
         run_kwargs["command"] = command
 
+    job.stage(80, "Starting container")
     job.log(f"Starting container '{instance_id}' on port {port} ...")
     container = get_docker().containers.run(
         image,
@@ -2222,6 +2356,7 @@ def _run_container(
         },
         **run_kwargs,
     )
+    job.stage(90, "Verifying startup")
     _verify_container_started(container, job, port)
 
     prev = load_state()["integrations"].get(instance_id, {})
@@ -2247,10 +2382,14 @@ def _run_container(
         "stack": stack if stack is not None else prev.get("stack"),
         "official": bool(entry.get("official") or external_runtime_profile(entry).get("patch_driver_metadata")),
         "auto_update": prev.get("auto_update", False),
+        "update_policy": prev.get("update_policy"),
         "installed_at": prev.get("installed_at") or datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     })
     record_event("install", instance_id, f"{label} started on port {port} ({source})")
+    if prev:
+        job.stage(95, "Refreshing Remote registrations")
+        refresh_remote_registrations(prev, load_state()["integrations"][instance_id], entry, job)
     job.log("Done.")
 
 
@@ -2261,7 +2400,12 @@ def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
         if _install_lock.locked():
             job.log("Another install is in progress — queued, waiting ...")
         with _install_lock:
+            job.stage(10, "Resolving version")
             version = version or "latest"
+            if version == "latest":
+                releases = [v for v in repo_versions(entry.get("repository") or "") if not v.get("prerelease")]
+                if releases:
+                    version = max(releases, key=lambda v: _vkey(v["tag"]))["tag"]
             profile = external_runtime_profile(entry)
             patch_metadata = bool(profile.get("patch_driver_metadata"))
             base_driver = entry_base_driver_id(entry)
@@ -2285,6 +2429,7 @@ def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
                     job.finish("success")
                     return
 
+            job.stage(25, "Pulling image or building source")
             image = image_candidate_for_entry(entry, version)
             source = "image"
             entrypoint = None
@@ -2844,6 +2989,7 @@ def api_registry(refresh: bool = False) -> dict[str, Any]:
             "author": it.get("author"),
             "description": it.get("description", ""),
             "repository": it.get("repository", ""),
+            "latest_version": it.get("latest_version"),
             "categories": it.get("categories", []),
             "features": it.get("features", []),
             "official": it.get("official", False),
@@ -2855,6 +3001,8 @@ def api_registry(refresh: bool = False) -> dict[str, Any]:
     return {
         "version": data.get("version"),
         "last_updated": data.get("last_updated"),
+        "versions_complete": data.get("versions_complete"),
+        "stale": bool(_registry_error),
         "categories": list(cats.values()),
         "developers": devs,
         "integrations": items,
@@ -2891,6 +3039,7 @@ def api_installed() -> list[dict[str, Any]]:
 
 
 @app.post("/api/custom-integrations/install", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_custom_repository_install(body: CustomRepositoryInstallBody) -> dict[str, str]:
     """Install a public Git repository without requiring a registry entry."""
     if not docker_available():
@@ -2972,7 +3121,7 @@ def api_custom_repository_install(body: CustomRepositoryInstallBody) -> dict[str
 
     instance_id, ordinal = next_instance_id(integration_id)
     port = resolve_port(body.port, instance_id=instance_id)
-    job = new_job("custom-install", instance_id)
+    job = new_job("custom-install", instance_id, port)
     threading.Thread(
         target=do_install,
         args=(entry, instance_id, ordinal, port, body.env, job, version, ordinal > 1),
@@ -2982,6 +3131,7 @@ def api_custom_repository_install(body: CustomRepositoryInstallBody) -> dict[str
 
 
 @app.post("/api/integrations/{integration_id}/install", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_install(integration_id: str, body: InstallBody) -> dict[str, str]:
     """Install (or replace) the default instance of an integration."""
     entry = find_integration(integration_id)
@@ -2992,7 +3142,7 @@ def api_install(integration_id: str, body: InstallBody) -> dict[str, str]:
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
     port = resolve_port(body.port, instance_id=integration_id)
-    job = new_job("install", integration_id)
+    job = new_job("install", integration_id, port)
     threading.Thread(
         target=do_install,
         args=(entry, integration_id, 1, port, body.env, job, body.version or "latest"),
@@ -3002,6 +3152,7 @@ def api_install(integration_id: str, body: InstallBody) -> dict[str, str]:
 
 
 @app.post("/api/integrations/{integration_id}/add-instance", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_add_instance(integration_id: str, body: InstallBody) -> dict[str, str]:
     """Spin up an additional, independent instance of an integration."""
     entry = resolve_integration_entry(integration_id)
@@ -3013,7 +3164,7 @@ def api_add_instance(integration_id: str, body: InstallBody) -> dict[str, str]:
         raise HTTPException(503, "Docker is not available")
     instance_id, ordinal = next_instance_id(integration_id)
     port = resolve_port(body.port, instance_id=instance_id)
-    job = new_job("install", instance_id)
+    job = new_job("install", instance_id, port)
     threading.Thread(
         target=do_install,
         args=(entry, instance_id, ordinal, port, body.env, job, body.version or "latest", True),
@@ -3023,6 +3174,7 @@ def api_add_instance(integration_id: str, body: InstallBody) -> dict[str, str]:
 
 
 @app.post("/api/instances/{instance_id}/config", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_config(instance_id: str, body: ConfigBody) -> dict[str, str]:
     rec = load_state()["integrations"].get(instance_id)
     if rec is None:
@@ -3030,19 +3182,20 @@ def api_config(instance_id: str, body: ConfigBody) -> dict[str, str]:
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
     port = resolve_port(body.port or int(rec.get("port") or 0), instance_id=instance_id)
-    job = new_job("reconfigure", instance_id)
+    job = new_job("reconfigure", instance_id, port)
     threading.Thread(target=do_reconfigure, args=(rec, port, body.env, job), daemon=True).start()
     return {"job_id": job.id}
 
 
 @app.post("/api/instances/{instance_id}/rebuild", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_rebuild(instance_id: str, body: RebuildBody) -> dict[str, str]:
     rec = load_state()["integrations"].get(instance_id)
     if rec is None:
         raise HTTPException(404, "Instance is not installed")
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
-    job = new_job("rebuild", instance_id)
+    job = new_job("rebuild", instance_id, int(rec["port"]))
     threading.Thread(target=do_rebuild, args=(rec, job, body.version), daemon=True).start()
     return {"job_id": job.id}
 
@@ -3058,10 +3211,18 @@ def api_auto_update(instance_id: str, body: AutoUpdateBody) -> dict[str, Any]:
     if rec is None:
         raise HTTPException(404, "Instance is not installed")
     rec["auto_update"] = bool(body.enabled)
+    rec["update_policy"] = {"mode": "stable" if body.enabled else "off", "delay_days": 0, "maintenance_window": ""}
     save_state(state)
     record_event("lifecycle", instance_id,
                  f"auto-update {'enabled' if body.enabled else 'disabled'}")
     return {"auto_update": rec["auto_update"]}
+
+
+@app.get("/api/jobs", dependencies=[Depends(require_token)])
+def api_jobs() -> list[dict[str, Any]]:
+    with _jobs_lock:
+        jobs = sorted(JOBS.values(), key=lambda j: j.created)
+    return [j.to_dict() for j in jobs]
 
 
 @app.get("/api/jobs/{job_id}", dependencies=[Depends(require_token)])
@@ -3072,12 +3233,16 @@ def api_job(job_id: str) -> dict[str, Any]:
     return job.to_dict()
 
 
+@serialize_allocation
 def _lifecycle(instance_id: str, action: str) -> dict[str, str]:
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
     c = _container_for(instance_id)
     if c is None:
         raise HTTPException(404, "Container not found")
+    with _jobs_lock:
+        if any(j.integration_id == instance_id and j.status == "running" for j in JOBS.values()):
+            raise HTTPException(409, "Instance operation in progress")
     getattr(c, action)()
     record_event("lifecycle", instance_id, f"{action} requested")
     return {"status": "ok", "action": action}
@@ -3099,7 +3264,11 @@ def api_restart(instance_id: str):
 
 
 @app.delete("/api/instances/{instance_id}", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_remove(instance_id: str, purge: bool = False):
+    with _jobs_lock:
+        if any(j.integration_id == instance_id and j.status == "running" for j in JOBS.values()):
+            raise HTTPException(409, "Instance operation in progress")
     rec = load_state()["integrations"].get(instance_id, {})
     integration_id = rec.get("integration_id", instance_id)
     if docker_available():
@@ -3455,6 +3624,42 @@ def _driver_is_ours(
     return (d.get("driver_type") or "").upper() == "EXTERNAL"
 
 
+def refresh_remote_registrations(previous, current, entry, job, only_remote=None):
+    """Reconnect matching external registrations without deleting configured entities."""
+    for rid, remote in load_remotes().get("remotes", {}).items():
+        if only_remote and rid != only_remote:
+            continue
+        try:
+            advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
+            if not advertise:
+                continue
+            old_url = build_driver_payload(entry, previous, advertise, int(previous["port"]))["driver_url"]
+            payload = build_driver_payload(entry, current, advertise, int(current["port"]))
+            driver = next((d for d in remote_all_drivers(remote)
+                           if _driver_is_ours(d, previous, old_url)), None)
+            if not driver:
+                continue
+            path = "/intg/drivers/" + urllib.parse.quote(payload["driver_id"], safe="")
+            response = remote_request(remote, "PATCH", path,
+                                      json_body={"driver_url": payload["driver_url"]}, timeout=20.0)
+            response.raise_for_status()
+            detail = remote_request(remote, "GET", path, timeout=10.0)
+            detail.raise_for_status()
+            actual = detail.json().get("version")
+            if str(actual or "").lstrip("v") != str(payload["version"]).lstrip("v"):
+                raise RuntimeError(f"Remote still reports {actual or 'unknown'}; expected {payload['version']}")
+            if job:
+                job.log(f"Remote {remote.get('name', rid)}: version verified")
+        except Exception as exc:
+            message = f"Remote registration refresh on {remote.get('name', rid)}: {exc}"
+            if job:
+                job.log("WARNING: " + message)
+            record_event("error", current["id"], message)
+        finally:
+            with _remote_drivers_lock:
+                _remote_drivers_cache.pop(rid, None)
+
+
 @app.get("/api/registrations", dependencies=[Depends(require_token)])
 def api_registrations() -> dict[str, list[dict[str, str]]]:
     """Map of installed instance id -> the remotes it's registered on."""
@@ -3620,6 +3825,8 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
         existing_url = str(existing_driver.get("driver_url") or "")
         existing_type = str(existing_driver.get("driver_type") or "").upper()
         if existing_url == payload["driver_url"]:
+            if existing_driver.get("version") != payload["version"]:
+                refresh_remote_registrations(rec, rec, entry, None, only_remote=rid)
             state = existing_driver.get("driver_state") or existing_driver.get("state")
             with _remote_drivers_lock:
                 _remote_drivers_cache.pop(rid, None)
@@ -4016,7 +4223,7 @@ def api_settings_export() -> dict[str, Any]:
         m = _mask(r)
         m.pop("has_pin", None); m.pop("has_api_key", None)
         safe_remotes.append(m)
-    return {"version": 1, "settings": {k:v for k,v in load_settings().items() if k != "token"},
+    return {"version": 1, "settings": {k:v for k,v in load_settings().items() if k not in {"token", "github_token", "registry_api_key"}},
             "alerts": {"events": load_alert_settings().get("events", {})},
             "remotes": safe_remotes}
 
@@ -4048,6 +4255,8 @@ def api_service_restart() -> dict[str, Any]:
 def api_update_policy(instance_id: str, body: UpdatePolicyBody) -> dict[str, Any]:
     if body.mode not in {"off", "notify", "stable", "prerelease", "scheduled"}:
         raise HTTPException(400, "Invalid update policy")
+    if body.mode == "scheduled" and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d", body.maintenance_window.strip()):
+        raise HTTPException(400, "Maintenance window must be HH:MM-HH:MM")
     with _state_lock:
         state = load_state(); rec = state.get("integrations", {}).get(instance_id)
         if not rec: raise HTTPException(404, "Instance is not installed")
@@ -4315,7 +4524,8 @@ def _auto_update_instance(iid: str, target: str) -> None:
             return
         record_event("update", iid,
                      f"auto-updating {rec.get('label', iid)} to {target}")
-        job = new_job("auto-update", iid)
+        with _allocation_lock:
+            job = new_job("auto-update", iid, int(rec["port"]))
         do_rebuild(rec, job, version=target)
     except Exception as exc:  # noqa: BLE001
         record_event("error", iid, f"auto-update failed: {exc}")
@@ -4331,6 +4541,8 @@ class AlertSettingsBody(BaseModel):
 class SetupBody(BaseModel):
     port_start: int | None = None
     registry_url: str | None = None
+    github_token: str | None = None
+    registry_api_key: str | None = None
     update_repo: str | None = None
     update_branch: str | None = None
     update_service: str | None = None
@@ -4350,6 +4562,8 @@ def api_get_setup() -> dict[str, Any]:
         "setup_complete": s["setup_complete"],
         "port_start": s["port_start"],
         "registry_url": s["registry_url"],
+        "github_token_configured": bool(s.get("github_token")),
+        "registry_api_key_configured": bool(s.get("registry_api_key")),
         "update_repo": s["update_repo"],
         "update_branch": s["update_branch"],
         "update_service": s["update_service"],
@@ -4371,7 +4585,7 @@ def api_post_setup(body: SetupBody) -> dict[str, Any]:
     patch: dict[str, Any] = {"setup_complete": bool(body.complete)}
     if body.port_start:
         patch["port_start"] = int(body.port_start)
-    for field in ("registry_url", "update_repo", "update_branch", "update_service", "token"):
+    for field in ("registry_url", "update_repo", "update_branch", "update_service", "token", "github_token", "registry_api_key"):
         val = getattr(body, field)
         if val is not None:
             patch[field] = val.strip()
@@ -4380,6 +4594,11 @@ def api_post_setup(body: SetupBody) -> dict[str, Any]:
     if body.dev_builds is not None:
         patch["dev_builds"] = bool(body.dev_builds)
     s = save_settings(patch)
+    if any(k in patch for k in ("registry_url", "registry_api_key", "github_token")):
+        global _registry_fetched
+        _registry_fetched = 0
+        with _versions_lock:
+            _versions_cache.clear()
     if body.webhook is not None or body.events is not None:
         cur = load_alert_settings()
         save_alert_settings(
@@ -4429,8 +4648,8 @@ def _alert_monitor() -> None:
                 if bad and not was_bad and prev is not None:
                     record_event("alert", iid, f"{rec.get('label', iid)} is {cur}")
                 _alert_state[iid] = cur
-            # update-available checks ~hourly
-            if tick % 60 == 0:
+            # Check every five minutes; registry TTL also five minutes.
+            if tick % 5 == 0:
                 for iid, rec in state.items():
                     try:
                         upd = compute_update(rec)
@@ -4438,11 +4657,15 @@ def _alert_monitor() -> None:
                         continue
                     if upd.get("update_available"):
                         target = upd.get("latest_version")
-                        if rec.get("auto_update") and target and iid not in _autoupdate_inflight:
+                        policy = update_policy(rec)
+                        if update_due(policy, upd) and target and iid not in _autoupdate_inflight:
+                            container = _container_for(iid)
+                            if container is None or container.status != "running":
+                                continue
                             _autoupdate_inflight.add(iid)
                             threading.Thread(target=_auto_update_instance,
                                              args=(iid, target), daemon=True).start()
-                        elif not rec.get("auto_update") and iid not in _notified_updates:
+                        elif policy.get("mode") == "notify" and iid not in _notified_updates:
                             _notified_updates.add(iid)
                             record_event("update", iid,
                                          f"update available for {rec.get('label', iid)}: "
