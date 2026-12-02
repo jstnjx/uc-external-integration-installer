@@ -70,7 +70,7 @@
     try{
       const history=await api('/api/migrations');
       body.querySelector('[data-history]').innerHTML='<h4>Migration history</h4>'+history.map(h=>'<div class="migration-usage"><strong>'+esc(h.source)+' → '+esc(h.target)+'</strong><div class="hint">'+esc(h.status)+'</div>'+(h.backup?'<button class="btn btn-line btn-sm" data-backup="'+esc(h.id)+'">Download Remote backup</button>':'')+'</div>').join('');
-      body.querySelectorAll('[data-backup]').forEach(b=>b.onclick=async()=>{try{const token=typeof TOKEN!=='undefined'?TOKEN:'';const r=await fetch('/api/migrations/'+encodeURIComponent(b.dataset.backup)+'/backup',{headers:token?{'Authorization':'Bearer '+token}:{}});if(!r.ok)throw Error('Backup download failed');const url=URL.createObjectURL(await r.blob()),a=document.createElement('a');a.href=url;a.download='remote-migration-'+b.dataset.backup+'.tar.gz';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){err(e);}});
+      body.querySelectorAll('[data-backup]').forEach(b=>b.onclick=async()=>{try{const accessToken=token();const r=await fetch('/api/migrations/'+encodeURIComponent(b.dataset.backup)+'/backup',{headers:accessToken?{'Authorization':'Bearer '+accessToken}:{}});if(!r.ok)throw Error('Backup download failed');const url=URL.createObjectURL(await r.blob()),a=document.createElement('a');a.href=url;a.download='remote-migration-'+b.dataset.backup+'.tar.gz';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){err(e);}});
     }catch(e){err(e);}
   };
   const controls=document.querySelector('.view-switch');

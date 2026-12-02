@@ -1138,6 +1138,8 @@ def version_gt(a: str, b: str) -> bool:
 
 
 def update_policy(rec: dict[str, Any]) -> dict[str, Any]:
+    if rec.get("inherit_update_policy"):
+        return {"mode": _management_settings()["default_policy"], "delay_days": 0, "maintenance_window": ""}
     return rec.get("update_policy") or {"mode": "stable" if rec.get("auto_update") else "notify",
                                         "delay_days": 0, "maintenance_window": ""}
 
@@ -1146,7 +1148,8 @@ def compute_update(rec: dict[str, Any]) -> dict[str, Any]:
     installed = rec.get("version") or "latest"
     policy = update_policy(rec)
     versions = repo_versions(rec.get("repository") or "")
-    candidates = [v for v in versions if policy.get("mode") == "prerelease" or not v.get("prerelease")]
+    ignored = set(rec.get("ignored_versions") or [])
+    candidates = [v for v in versions if v["tag"] not in ignored and (policy.get("mode") == "prerelease" or not v.get("prerelease"))]
     latest = max(candidates, key=lambda v: _vkey(v["tag"]), default=None)
     tag = latest["tag"] if latest else None
     available = bool(tag and installed != "latest" and version_gt(tag, installed))
@@ -2359,11 +2362,12 @@ def _run_container(
     entry: dict[str, Any], instance_id: str, ordinal: int, image: str, source: str,
     port: int, extra_env: dict[str, str], entrypoint: str | None, job: Job,
     version: str = "latest", stack: str | None = None, platform: str | None = None,
+    snapshot_previous: bool = True,
 ):
     integration_id = entry["id"]
     cfg = CONFIG_DIR / instance_id
     job.stage(65, "Preparing runtime")
-    _prepare_config_directory(image, cfg, job)
+    previous_record = load_state()["integrations"].get(instance_id, {})
 
     env = base_environment(port, entrypoint, entry)
     env.update({str(k): str(v) for k, v in (extra_env or {}).items()})
@@ -2371,14 +2375,17 @@ def _run_container(
     base_driver = entry_base_driver_id(entry)
     driver_id = instance_driver_id(base_driver, ordinal)
     name = entry.get("name", integration_id)
-    label = instance_label(name, ordinal)
+    label = previous_record.get("label") or instance_label(name, ordinal)
 
     volumes = {str(cfg): {"bind": "/config", "mode": "rw"}}
-    volumes.update(_runtime_volumes(entry, instance_id, image, job))
 
     run_kwargs: dict[str, Any] = {}
     if platform:
         run_kwargs["platform"] = platform
+    if previous_record.get("cpu_limit"):
+        run_kwargs["nano_cpus"] = int(previous_record["cpu_limit"] * 1_000_000_000)
+    if previous_record.get("memory_limit_mb"):
+        run_kwargs["mem_limit"] = int(previous_record["memory_limit_mb"]) * 1024 * 1024
     command = external_runtime_profile(entry).get("command")
     if command:
         run_kwargs["command"] = command
@@ -2387,6 +2394,7 @@ def _run_container(
     was_running = False
     renamed = False
     container = None
+    previous_snapshot = None
     try:
         if existing is not None:
             existing.reload()
@@ -2399,8 +2407,13 @@ def _run_container(
             existing.reload()
             if existing.status in ("running", "restarting", "paused"):
                 raise RuntimeError("Previous container did not stop; refusing replacement")
+            if snapshot_previous and previous_record:
+                job.stage(70, "Saving rollback snapshot")
+                previous_snapshot = _snapshot_create(instance_id, existing, job)
             existing.rename(f"{instance_id}-rollback-{job.id}")
             renamed = True
+        _prepare_config_directory(image, cfg, job)
+        volumes.update(_runtime_volumes(entry, instance_id, image, job))
         job.stage(75, "Waiting for port release")
         _wait_for_port_release(port, job)
         job.stage(80, "Starting container")
@@ -2438,6 +2451,12 @@ def _run_container(
                 except Exception as rollback_exc:
                     job.log(f"ERROR: could not restore previous container name: {rollback_exc}")
                     raise
+            if previous_snapshot is not None:
+                try:
+                    _snapshot_restore_data(instance_id, previous_snapshot)
+                except Exception as rollback_exc:
+                    job.log(f"ERROR: could not restore previous configuration: {rollback_exc}")
+                    raise
             if was_running:
                 try:
                     existing.start()
@@ -2453,6 +2472,7 @@ def _run_container(
 
     prev = load_state()["integrations"].get(instance_id, {})
     record_integration({
+        **{k: prev[k] for k in ("group", "tags", "web_ui_port", "web_ui_https", "cpu_limit", "memory_limit_mb", "ignored_versions", "inherit_update_policy") if k in prev},
         "instance_id": instance_id,
         "id": instance_id,
         "integration_id": integration_id,
@@ -2482,6 +2502,8 @@ def _run_container(
     if prev:
         job.stage(95, "Refreshing Remote registrations")
         refresh_remote_registrations(prev, load_state()["integrations"][instance_id], entry, job)
+    if previous_snapshot is not None:
+        _snapshot_prune(instance_id)
     job.log("Done.")
 
 
@@ -3123,6 +3145,7 @@ def api_registry(refresh: bool = False) -> dict[str, Any]:
             "description": it.get("description", ""),
             "repository": it.get("repository", ""),
             "latest_version": it.get("latest_version"),
+            "metadata": {k:it[k] for k in ("icon", "documentation", "architectures", "platforms", "min_firmware", "min_api", "verified", "external_runtime") if k in it},
             "categories": it.get("categories", []),
             "features": it.get("features", []),
             "official": it.get("official", False),
@@ -3348,6 +3371,7 @@ def api_auto_update(instance_id: str, body: AutoUpdateBody) -> dict[str, Any]:
         rec = state["integrations"].get(instance_id)
         if rec is None:
             raise HTTPException(404, "Instance is not installed")
+        rec["inherit_update_policy"] = False
         rec["auto_update"] = bool(body.enabled)
         rec["update_policy"] = {"mode": "stable" if body.enabled else "off", "delay_days": 0, "maintenance_window": ""}
         save_state(state)
@@ -4411,6 +4435,7 @@ def api_update_policy(instance_id: str, body: UpdatePolicyBody) -> dict[str, Any
     with _state_lock:
         state = load_state(); rec = state.get("integrations", {}).get(instance_id)
         if not rec: raise HTTPException(404, "Instance is not installed")
+        rec["inherit_update_policy"] = False
         rec["update_policy"] = {"mode": body.mode, "delay_days": max(0, int(body.delay_days)),
                                 "maintenance_window": body.maintenance_window.strip()}
         rec["auto_update"] = body.mode in {"stable", "prerelease", "scheduled"}
@@ -4548,7 +4573,7 @@ def api_prune(options: PruneOptions | None = None) -> dict[str, Any]:
             for img in client.images.list():
                 tags = img.tags or []
                 local = [t for t in tags if t.startswith("uc-local/")]
-                if local and not any(t in in_use for t in tags):
+                if local and not any(t in in_use or t.startswith("uc-rollback/") for t in tags):
                     try:
                         client.images.remove(img.id, force=True)
                         removed.extend(local)
@@ -4681,6 +4706,15 @@ def _auto_update_instance(iid: str, target: str) -> None:
                 return
             container = _container_for(iid)
             if container is None or container.status != "running":
+                return
+            if _management_settings()["staged_rollouts"]:
+                siblings = [x for x in load_state()["integrations"].values() if x.get("integration_id") == rec.get("integration_id") and x["id"] != iid]
+                with _jobs_lock:
+                    if any(j.status == "running" and any(x["id"] == j.integration_id for x in siblings) for j in JOBS.values()):
+                        return
+                if any(time.monotonic() < _autoupdate_retry_after.get(x["id"], 0) for x in siblings):
+                    return
+            if not _activity_update_allowed(rec):
                 return
             job = new_job("auto-update", iid, int(rec["port"]))
         record_event("update", iid, f"auto-updating {rec.get('label', iid)} to {target}")
@@ -4816,6 +4850,11 @@ def _alert_monitor() -> None:
                 _alert_state[iid] = cur
             # Check every five minutes; registry TTL also five minutes.
             if tick % 5 == 0:
+                try:
+                    _record_metrics()
+                    _scheduled_backup()
+                except Exception:
+                    pass
                 for iid, rec in state.items():
                     try:
                         upd = compute_update(rec)
@@ -5289,6 +5328,433 @@ def api_migration_backup(mid: str):
     if not path.is_file():
         raise HTTPException(404, "Backup unavailable")
     return FileResponse(path, filename=f"remote-migration-{mid}.tar.gz")
+
+
+
+# ---- Extended instance management ----------------------------------------
+MANAGEMENT_FILE = DATA_DIR / "management.json"
+SNAPSHOT_DIR = DATA_DIR / "instance-snapshots"
+_management_lock = threading.RLock()
+_history_lock = threading.Lock()
+METRICS_FILE = DATA_DIR / "metrics.jsonl"
+
+
+def _management_settings():
+    defaults = {"default_policy": "notify", "activity_guard": True, "snapshot_retention": 5,
+                "scheduled_backup_hours": 0, "last_backup": 0, "staged_rollouts": True}
+    try:
+        defaults.update(json.loads(MANAGEMENT_FILE.read_text()))
+    except (OSError, ValueError):
+        pass
+    return defaults
+
+
+def _management_save(settings):
+    _migration_write_private(MANAGEMENT_FILE, json.dumps(settings, indent=2).encode())
+
+
+def _instance_record(iid):
+    rec = load_state()["integrations"].get(iid)
+    if not rec:
+        raise HTTPException(404, "Instance is not installed")
+    return rec
+
+
+def _instance_idle(iid):
+    with _jobs_lock:
+        if any(j.integration_id == iid and j.status == "running" for j in JOBS.values()):
+            raise HTTPException(409, "Instance has an operation in progress")
+
+
+def _snapshot_entries(iid):
+    result = []
+    for path in (SNAPSHOT_DIR / iid).glob("*/metadata.json"):
+        try:
+            meta = json.loads(path.read_text())
+            result.append({"id": path.parent.name, "version": meta["record"].get("version"),
+                           "created": meta["created"], "image": meta["image"], "reason": meta.get("reason", "replacement")})
+        except (OSError, ValueError, KeyError):
+            continue
+    return sorted(result, key=lambda x: x["created"], reverse=True)
+
+
+def _snapshot_create(iid, existing, job, reason="replacement"):
+    """Cold copy of managed volumes, plus an immutable tag for the old image."""
+    rec = _instance_record(iid)
+    key = uuid.uuid4().hex[:12]
+    folder = SNAPSHOT_DIR / iid / key
+    folder.mkdir(mode=0o700, parents=True, exist_ok=False)
+    tag = "uc-rollback/" + re.sub(r"[^a-z0-9_.-]", "-", iid.lower()) + ":" + key
+    try:
+        image = existing.image
+        if not image.tag(tag.split(":")[0], key):
+            raise RuntimeError("Could not retain previous image")
+        for root, name in ((CONFIG_DIR, "config"), (RUNTIME_DATA_DIR, "integration-data")):
+            src = root / iid
+            if src.exists():
+                shutil.copytree(src, folder / name, symlinks=True)
+        meta = {"created": datetime.now(timezone.utc).isoformat(), "record": rec,
+                "image": tag, "image_id": image.id, "reason": reason}
+        _migration_write_private(folder / "metadata.json", json.dumps(meta, indent=2).encode())
+        job.log(f"Saved previous image and configuration snapshot {key}")
+        return folder
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        try:
+            get_docker().images.remove(tag, force=False)
+        except Exception:
+            pass
+        raise
+
+
+def _snapshot_restore_data(iid, folder):
+    """Replace only managed volume roots using directory swaps, reverting
+    completed swaps if a later copy fails. No archive extraction."""
+    token = uuid.uuid4().hex
+    swaps = []
+    try:
+        for root, name in ((CONFIG_DIR, "config"), (RUNTIME_DATA_DIR, "integration-data")):
+            dest = root / iid
+            previous = root / (".rollback-" + token + "-" + iid)
+            staged = root / (".restore-" + token + "-" + iid)
+            root.mkdir(parents=True, exist_ok=True)
+            source = folder / name
+            if source.exists():
+                shutil.copytree(source, staged, symlinks=True)
+            if dest.exists():
+                dest.rename(previous)
+            swaps.append((dest, previous, staged))
+            if staged.exists():
+                staged.rename(dest)
+        for dest, previous, staged in swaps:
+            shutil.rmtree(previous, ignore_errors=True)
+    except Exception:
+        for dest, previous, staged in reversed(swaps):
+            shutil.rmtree(dest, ignore_errors=True)
+            if previous.exists():
+                previous.rename(dest)
+            shutil.rmtree(staged, ignore_errors=True)
+        raise
+
+
+def _snapshot_prune(iid, keep=None):
+    keep = max(1, int(keep or _management_settings()["snapshot_retention"]))
+    for item in _snapshot_entries(iid)[keep:]:
+        try:
+            get_docker().images.remove(item["image"], force=False)
+        except Exception:
+            # A running rollback may still use the image. Keep the snapshot.
+            continue
+        shutil.rmtree(SNAPSHOT_DIR / iid / item["id"], ignore_errors=True)
+
+
+class InstanceMetadataBody(BaseModel):
+    label: str | None = None
+    group: str | None = None
+    tags: list[str] | None = None
+    web_ui_port: int | None = None
+    web_ui_https: bool | None = None
+    cpu_limit: float | None = None
+    memory_limit_mb: int | None = None
+    ignored_versions: list[str] | None = None
+    inherit_update_policy: bool | None = None
+
+
+@app.patch("/api/instances/{iid}/metadata", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_instance_metadata(iid: str, body: InstanceMetadataBody):
+    _instance_idle(iid)
+    patch = body.model_dump(exclude_none=True) if hasattr(body, "model_dump") else body.dict(exclude_none=True)
+    if "label" in patch and not patch["label"].strip():
+        raise HTTPException(400, "Display name must not be empty")
+    if "web_ui_port" in patch and not 0 <= patch["web_ui_port"] <= 65535:
+        raise HTTPException(400, "Invalid Web UI port")
+    if "cpu_limit" in patch and not 0 <= patch["cpu_limit"] <= 128:
+        raise HTTPException(400, "Invalid CPU limit")
+    if "memory_limit_mb" in patch and not (patch["memory_limit_mb"] == 0 or 16 <= patch["memory_limit_mb"] <= 1048576):
+        raise HTTPException(400, "Invalid memory limit")
+    for key in ("tags", "ignored_versions"):
+        if key in patch:
+            patch[key] = list(dict.fromkeys(x.strip()[:120] for x in patch[key] if x.strip()))[:50]
+    for key in ("label", "group"):
+        if key in patch:
+            patch[key] = patch[key].strip()[:100]
+    with _state_lock:
+        state = load_state()
+        rec = state["integrations"].get(iid)
+        if not rec:
+            raise HTTPException(404, "Unknown instance")
+        rec.update(patch)
+        save_state(state)
+    return {"ok": True}
+
+
+@app.get("/api/instances/{iid}/snapshots", dependencies=[Depends(require_token)])
+def api_instance_snapshots(iid: str):
+    _instance_record(iid)
+    return _snapshot_entries(iid)
+
+
+def _rollback_worker(rec, snapshot, job):
+    iid = rec["id"]
+    existing = None
+    running = False
+    current = None
+    try:
+        with _install_lock:
+            existing = _container_for(iid)
+            if existing is None:
+                raise RuntimeError("Current container is missing")
+            existing.reload()
+            running = existing.status in ("running", "restarting")
+            if running:
+                existing.stop(timeout=15)
+            existing.reload()
+            if existing.status not in ("exited", "created", "dead"):
+                raise RuntimeError("Current container did not stop")
+            current = _snapshot_create(iid, existing, job, "before rollback")
+            job.stage(30, "Restoring previous configuration")
+            meta = json.loads((snapshot / "metadata.json").read_text())
+            old = meta["record"]
+            # Use immutable retained image, not a mutable version tag.
+            if get_docker().images.get(meta["image"]).id != meta["image_id"]:
+                raise RuntimeError("Snapshot image identity changed")
+            _snapshot_restore_data(iid, snapshot)
+            entry = entry_from_record(old)
+            _run_container(entry, iid, old.get("instance", 1), meta["image"], old.get("source", "image"),
+                           int(old["port"]), old.get("env", {}), old.get("entrypoint") or None,
+                           job, old.get("version", "latest"), old.get("stack"), snapshot_previous=False)
+            job.finish("success", "Previous version and configuration restored")
+            # Automatic updating must not immediately undo an explicit rollback.
+            with _state_lock:
+                state = load_state()
+                r = state["integrations"].get(iid)
+                if r:
+                    r["inherit_update_policy"] = False
+                    r["auto_update"] = False
+                    r["update_policy"] = {"mode":"notify","delay_days":0,"maintenance_window":""}
+                    save_state(state)
+    except Exception as exc:
+        try:
+            c = _container_for(iid)
+            if current is not None:
+                if c is not None and c.status in ("running", "restarting"):
+                    c.stop(timeout=15)
+                _snapshot_restore_data(iid, current)
+            if running and c is not None:
+                c.start()
+        except Exception as recovery:
+            job.log(f"Rollback recovery failed: {recovery}. Snapshot retained.")
+        job.finish("error", f"Rollback failed: {exc}")
+
+
+@app.post("/api/instances/{iid}/snapshots/{sid}/rollback", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_instance_rollback(iid: str, sid: str):
+    rec = _instance_record(iid)
+    if not re.fullmatch(r"[a-f0-9]{12}", sid):
+        raise HTTPException(404, "Unknown snapshot")
+    folder = SNAPSHOT_DIR / iid / sid
+    if not (folder / "metadata.json").is_file():
+        raise HTTPException(404, "Unknown snapshot")
+    meta = json.loads((folder / "metadata.json").read_text())
+    port = resolve_port(int(meta["record"]["port"]), iid)
+    job = new_job("rollback", iid, port)
+    threading.Thread(target=_rollback_worker, args=(rec, folder, job), daemon=True).start()
+    return {"job_id": job.id}
+
+
+class CloneBody(BaseModel):
+    port: int | None = None
+    copy_configuration: bool = False
+
+
+@app.post("/api/instances/{iid}/clone", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_instance_clone(iid: str, body: CloneBody):
+    rec = _instance_record(iid)
+    _instance_idle(iid)
+    source = _container_for(iid)
+    if source is None:
+        raise HTTPException(409, "Source container is missing")
+    if body.copy_configuration and source.status not in ("exited", "created"):
+        raise HTTPException(409, "Stop the source before copying its configuration; environment-only clones do not require stopping")
+    entry = entry_from_record(rec)
+    dest, ordinal = next_instance_id(rec.get("integration_id", iid))
+    port = resolve_port(body.port, dest)
+    job = new_job("clone", dest, port)
+    try:
+        if body.copy_configuration:
+            for root in (CONFIG_DIR, RUNTIME_DATA_DIR):
+                if (root / iid).exists():
+                    shutil.copytree(root / iid, root / dest, symlinks=True)
+        # Rebuild metadata-patched integrations instead of reusing the source driver's ID.
+        threading.Thread(target=do_install, args=(entry, dest, ordinal, port, rec.get("env", {}), job, rec.get("version","latest"), True), daemon=True).start()
+    except Exception as exc:
+        job.finish("error", str(exc))
+    return {"job_id": job.id, "instance_id": dest}
+
+
+def _activity_update_allowed(rec):
+    if not _management_settings().get("activity_guard"):
+        return True
+    # Fail closed for registered Remotes that are unreachable or cannot be read.
+    for remote in load_remotes()["remotes"].values():
+        try:
+            inventory = _migration_inventory(remote)
+            instance_ids = {x["integration_id"] for x in inventory if x["driver_id"] == rec.get("driver_id") and x["driver_type"].upper() == "EXTERNAL"}
+            ids = {e["entity_id"] for x in inventory if x["integration_id"] in instance_ids for e in x["entities"]}
+            if not ids:
+                continue
+            for activity in _migration_list(remote, "/activities"):
+                state = str((activity.get("attributes") or {}).get("state", "")).lower()
+                if state in ("off", "idle", "inactive", "stopped"):
+                    continue
+                detail = _migration_get(remote, "/activities/" + _migration_path(activity["entity_id"]))
+                if _migration_hits(detail.get("options", {}), ids):
+                    return False
+                # A summary without UI and button data may omit dependencies.
+                for path in ("/buttons", "/ui"):
+                    if _migration_hits(_migration_get(remote, "/activities/" + _migration_path(activity["entity_id"]) + path), ids):
+                        return False
+        except Exception:
+            return False
+    return True
+
+
+class ManagementSettingsBody(BaseModel):
+    default_policy: str = "notify"
+    activity_guard: bool = True
+    snapshot_retention: int = 5
+    scheduled_backup_hours: int = 0
+    staged_rollouts: bool = True
+
+
+@app.get("/api/management/settings", dependencies=[Depends(require_token)])
+def api_management_settings():
+    return _management_settings()
+
+
+@app.put("/api/management/settings", dependencies=[Depends(require_token)])
+def api_management_settings_put(body: ManagementSettingsBody):
+    if body.default_policy not in ("off","notify","stable","prerelease") or not 1 <= body.snapshot_retention <= 50 or not 0 <= body.scheduled_backup_hours <= 720:
+        raise HTTPException(400, "Invalid management settings")
+    with _management_lock:
+        settings = _management_settings()
+        settings.update(body.model_dump() if hasattr(body, "model_dump") else body.dict())
+        _management_save(settings)
+    return settings
+
+
+def _record_metrics():
+    now = datetime.now(timezone.utc).isoformat()
+    data = {}
+    for iid, rec in load_state()["integrations"].items():
+        c = _container_for(iid)
+        status = c.status if c else "missing"
+        cached = _stats_cache["data"].get(iid, {})
+        data[iid] = {"status": status, "cpu_pct": cached.get("cpu_pct"), "mem_used": cached.get("mem_used"),
+                     "health": cached.get("health"), "restarts": c.attrs.get("RestartCount", 0) if c else None}
+    with _history_lock:
+        with METRICS_FILE.open("a") as stream:
+            stream.write(json.dumps({"ts": now, "instances": data}) + "\n")
+        if METRICS_FILE.stat().st_size > 32_000_000:
+            lines = METRICS_FILE.read_text().splitlines()[-8640:]
+            _migration_write_private(METRICS_FILE, ("\n".join(lines)+"\n").encode())
+
+
+@app.get("/api/management/history", dependencies=[Depends(require_token)])
+def api_management_history(hours: int = 24):
+    hours = min(max(hours, 1), 720)
+    cutoff = time.time() - hours * 3600
+    rows = []
+    with _history_lock:
+        if METRICS_FILE.exists():
+            for line in METRICS_FILE.read_text().splitlines():
+                try:
+                    row = json.loads(line)
+                    if datetime.fromisoformat(row["ts"]).timestamp() >= cutoff:
+                        rows.append(row)
+                except (ValueError, KeyError):
+                    continue
+    return rows
+
+
+@app.get("/api/management/ports", dependencies=[Depends(require_token)])
+def api_management_ports():
+    return [{"instance": iid, "label": rec.get("label", iid), "driver_port": rec.get("port"),
+             "web_ui_port": rec.get("web_ui_port") or None}
+            for iid, rec in load_state()["integrations"].items()]
+
+
+@app.get("/api/management/matrix", dependencies=[Depends(require_token)])
+def api_management_matrix():
+    remotes = load_remotes()["remotes"]
+    state = load_state()["integrations"]
+    columns = []
+    for rid, remote in remotes.items():
+        try:
+            drivers = _migration_list(remote, "/intg/drivers")
+            rows = {}
+            for iid, rec in state.items():
+                entry = resolve_integration_entry(rec.get("integration_id", iid)) or entry_from_record(rec)
+                advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
+                expected = build_driver_payload(entry, rec, advertise, int(rec["port"]))["driver_url"] if advertise else None
+                matches = [d for d in drivers if d.get("driver_id") == rec.get("driver_id")]
+                good = any(_driver_is_ours(d, rec, expected) for d in matches)
+                rows[iid] = "registered" if good else ("conflict" if matches else "unregistered")
+            owned = {r.get("driver_id") for r in state.values()}
+            unknown = [{"driver_id": d.get("driver_id"),"name":d.get("name")} for d in drivers
+                       if str(d.get("driver_type")).upper()=="EXTERNAL" and d.get("driver_id") not in owned]
+            columns.append({"id": rid, "name": remote.get("name",rid), "rows":rows,"unmanaged":unknown})
+        except Exception:
+            columns.append({"id":rid,"name":remote.get("name",rid),"rows":{},"error":"Remote unavailable"})
+    return columns
+
+
+def _scheduled_backup():
+    with _management_lock:
+        settings = _management_settings()
+        interval = int(settings.get("scheduled_backup_hours",0))
+        if not interval or time.time()-settings.get("last_backup",0) < interval*3600:
+            return
+        with _jobs_lock:
+            if any(j.status=="running" for j in JOBS.values()):
+                return
+        # Online backup is best-effort, not a transactional database snapshot.
+        folder = DATA_DIR / "scheduled-backups"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        destination = folder / (datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + ".tar.gz")
+        tmp = destination.with_suffix(".tmp")
+        try:
+            fd = os.open(tmp, os.O_CREAT|os.O_WRONLY|os.O_TRUNC,0o600)
+            with os.fdopen(fd,"wb") as stream, tarfile.open(fileobj=stream,mode="w:gz") as tar:
+                for path, name in ((STATE_FILE,"state.json"),(CONFIG_DIR,"config"),(RUNTIME_DATA_DIR,"integration-data")):
+                    if path.exists():
+                        tar.add(path,arcname=name)
+            tmp.replace(destination)
+            settings["last_backup"]=time.time()
+            _management_save(settings)
+            for path in sorted(folder.glob("*.tar.gz"),reverse=True)[settings["snapshot_retention"]:]:
+                path.unlink()
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+@app.get("/api/management/backups", dependencies=[Depends(require_token)])
+def api_management_backups():
+    return [{"name":p.name,"size":p.stat().st_size} for p in sorted((DATA_DIR/"scheduled-backups").glob("*.tar.gz"),reverse=True)]
+
+
+@app.get("/api/management/backups/{name}", dependencies=[Depends(require_token)])
+def api_management_backup_download(name: str):
+    if not re.fullmatch(r"\d{8}-\d{6}\.tar\.gz",name):
+        raise HTTPException(404,"Unknown backup")
+    path=DATA_DIR/"scheduled-backups"/name
+    if not path.is_file():
+        raise HTTPException(404,"Unknown backup")
+    return FileResponse(path,filename="uc-installer-"+name)
+
 
 
 @app.get("/")
