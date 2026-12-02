@@ -1242,15 +1242,43 @@ def base_environment(port: int, entrypoint: str | None,
 
 
 def _host_port_bound(port: int) -> bool:
-    """True if something on the host is already bound to the TCP port."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("0.0.0.0", int(port)))
-        return False
-    except OSError:
-        return True
-    finally:
-        s.close()
+    """Check for a conflicting bind, ignoring reusable TCP TIME_WAIT sockets."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("0.0.0.0", int(port)))
+            # listen() also detects sockets sharing SO_REUSEADDR that have
+            # bound but have not yet started listening.
+            sock.listen(1)
+            return False
+        except OSError:
+            return True
+
+
+def _wait_for_port_release(port: int, job, timeout: float = 25.0) -> None:
+    """Allow Docker shutdown and host-network socket cleanup before replacing."""
+    deadline = time.monotonic() + timeout
+    if not _host_port_bound(port):
+        return
+    job.log(f"Waiting for TCP port {port} to become available ...")
+    while time.monotonic() < deadline:
+        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+        if not _host_port_bound(port):
+            job.log(f"TCP port {port} released")
+            return
+    # Never terminate an unrelated service to claim its port.
+    if shutil.which("ss"):
+        try:
+            result = subprocess.run(["ss", "-ltnp", "sport", "=", f":{port}"],
+                                    capture_output=True, text=True, timeout=5)
+            if result.stdout.strip():
+                job.log("Host TCP listeners:")
+                for line in result.stdout.splitlines():
+                    job.log(line)
+        except (OSError, subprocess.SubprocessError) as exc:
+            job.log(f"Could not inspect listeners: {exc}")
+    raise RuntimeError(f"TCP port {port} remains unavailable after {timeout:g}s; "
+                       f"inspect with sudo ss -ltnp 'sport = :{port}'")
 
 
 def _port_free(port: int, exclude: str | None = None) -> bool:
@@ -2362,14 +2390,19 @@ def _run_container(
     try:
         if existing is not None:
             existing.reload()
-            was_running = existing.status in ("running", "restarting")
+            was_running = existing.status in ("running", "restarting", "paused")
             job.log("Stopping previous container before replacement ...")
+            if existing.status == "paused":
+                existing.unpause()
             if was_running:
                 existing.stop(timeout=15)
+            existing.reload()
+            if existing.status in ("running", "restarting", "paused"):
+                raise RuntimeError("Previous container did not stop; refusing replacement")
             existing.rename(f"{instance_id}-rollback-{job.id}")
             renamed = True
-        if _host_port_bound(port):
-            raise RuntimeError(f"Port {port} is still occupied after stopping the previous container")
+        job.stage(75, "Waiting for port release")
+        _wait_for_port_release(port, job)
         job.stage(80, "Starting container")
         job.log(f"Starting container '{instance_id}' on port {port} ...")
         container = get_docker().containers.run(
