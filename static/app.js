@@ -190,8 +190,30 @@ async function loadInstalled() {
     if (TAB === 'browse') renderBrowse();
   } catch (e) {}
 }
+let updatesRequest = null;
+let updatesCheckedAt = 0;
+let updatesLastAttempt = 0;
+let updatesError = '';
 async function loadUpdates() {
-  try { UPDATES = await api('/api/updates'); updateOverview(); renderInstalled(); } catch (e) {}
+  if (updatesRequest) return updatesRequest;
+  updatesError = '';
+  updatesLastAttempt = Date.now();
+  updatesRequest = (async () => {
+    try {
+      UPDATES = await api('/api/updates', {timeout: 60000}) || {};
+      updatesCheckedAt = Date.now();
+      return true;
+    } catch (e) {
+      updatesError = e.message || 'Update check failed';
+      return false;
+    } finally {
+      updatesRequest = null;
+      updateOverview();
+      renderInstalled();
+    }
+  })();
+  if (typeof renderUpdates === 'function') renderUpdates();
+  return updatesRequest;
 }
 async function loadRegistrations() {
   try { REGS = await api('/api/registrations'); updateOverview(); renderInstalled(); } catch (e) {}
@@ -199,13 +221,12 @@ async function loadRegistrations() {
 async function refreshInstalledData(includeUpdates = false) {
   try {
     const requests = [api('/api/installed'), api('/api/registrations'), api('/api/stats')];
-    if (includeUpdates) requests.push(api('/api/updates'));
+    if (includeUpdates) requests.push(loadUpdates());
     const results = await Promise.all(requests);
     INSTALLED = results[0] || [];
     REGS = results[1] || {};
     STATS = results[2] || {};
-    if (includeUpdates) UPDATES = results[3] || {};
-    if ($('installedCount')) $('installedCount').textContent = INSTALLED.length;
+     if ($('installedCount')) $('installedCount').textContent = INSTALLED.length;
     updateOverview();
     renderInstalled();
     if (TAB === 'browse') renderBrowse();
@@ -326,12 +347,14 @@ function toggleDetails(id) {
 
 function updateOverview() {
   const running = INSTALLED.filter(i => i.status === 'running').length;
-  const updates = Object.values(UPDATES || {}).filter(u => u && u.update_available).length;
+  const updates = INSTALLED.filter(it => UPDATES[it.id]?.update_available).length;
   const registered = Object.values(REGS || {}).filter(v => Array.isArray(v) && v.length).length;
   if ($('overviewInstalled')) $('overviewInstalled').textContent = INSTALLED.length;
   if ($('overviewRunning')) $('overviewRunning').textContent = running;
   if ($('overviewUpdates')) $('overviewUpdates').textContent = updates;
   if ($('overviewRegistered')) $('overviewRegistered').textContent = registered;
+  if ($('updatesCount')) $('updatesCount').textContent = updates;
+  if (typeof renderUpdates === 'function') renderUpdates();
 }
 function filteredInstalled() {
   const q = $('installedSearch') ? $('installedSearch').value.trim().toLowerCase() : '';
@@ -1281,11 +1304,17 @@ function switchTab(t) {
   TAB = t;
   $('browse').style.display = t === 'browse' ? 'block' : 'none';
   $('installed').style.display = t === 'installed' ? 'block' : 'none';
+  $('updates').style.display = t === 'updates' ? 'block' : 'none';
+  $('tabUpdatesBtn').classList.toggle('active', t === 'updates');
+  for (const [id, active] of [['tabInstalledBtn',t==='installed'],['tabBrowseBtn',t==='browse'],['tabUpdatesBtn',t==='updates']]) {
+    if (active) $(id).setAttribute('aria-current','page'); else $(id).removeAttribute('aria-current');
+  }
   $('tabBrowseBtn').classList.toggle('active', t === 'browse');
   $('tabInstalledBtn').classList.toggle('active', t === 'installed');
-  if ($('workspaceHint')) $('workspaceHint').textContent = t === 'installed' ? 'Operate containers, versions, registration, and runtime health.' : 'Find integrations from the configured registry.';
+  if ($('workspaceHint')) $('workspaceHint').textContent = t === 'installed' ? 'Operate containers, versions, registration, and runtime health.' : t === 'updates' ? 'Review available integration releases and update policies.' : 'Find integrations from the configured registry.';
   if (t === 'installed') refreshInstalledData(false);
   if (t === 'browse') renderBrowse();
+  if (t === 'updates') { if (typeof renderUpdates === 'function') renderUpdates(); refreshInstalledData(true); }
 }
 function hideAllWorkspacePanels() {
   document.querySelectorAll('.workspace-panel.show').forEach(p => p.classList.remove('show'));
@@ -1558,7 +1587,10 @@ async function init() {
   loadRemotes();
   if (installedTimer) clearInterval(installedTimer);
   installedTimer = setInterval(() => {
-    if (!document.querySelector('.workspace-panel.show') && !document.querySelector('.menu.show')) refreshInstalledData(false);
+    if (!document.querySelector('.workspace-panel.show') && !document.querySelector('.menu.show')) {
+      refreshInstalledData(false);
+      if (TAB === 'updates' && !updatesRequest && Date.now() - Math.max(updatesCheckedAt, updatesLastAttempt) >= 60000) loadUpdates();
+    }
   }, 6000);
 }
 
@@ -1660,7 +1692,7 @@ function setHash(route,replace=false){ const h='#/'+route; if(location.hash!==h)
 const _switchTab=switchTab; switchTab=function(t){ _switchTab(t); setHash(t); };
 const _showWorkspacePanel=showWorkspacePanel; showWorkspacePanel=function(id){ _showWorkspacePanel(id); setHash(routeForPanel(id)); };
 const _hideWorkspacePanel=hideWorkspacePanel; hideWorkspacePanel=function(id){ _hideWorkspacePanel(id); setHash(TAB||'browse'); };
-function applyRoute(){ const r=(location.hash||'#/installed').replace(/^#\/?/,''); if(r==='browse'||r==='installed'){_switchTab(r);return;} if(r==='remotes'){openRemotes();return;} if(r==='activity'){openActivity();return;} if(r==='health'){openHealth();return;} if(r==='diagnostics'){openDiagnostics();return;} if(r==='settings'){openMaint();return;} if(r==='repository-install'){openRepositoryInstall();return;} if(r==='installer-logs'){openInstallerLogs();return;} if(r.startsWith('logs/')){openLogs(decodeURIComponent(r.slice(5)));return;} }
+function applyRoute(){ const r=(location.hash||'#/installed').replace(/^#\/?/,''); if(r==='browse'||r==='installed'||r==='updates'){_switchTab(r);return;} if(r==='remotes'){openRemotes();return;} if(r==='activity'){openActivity();return;} if(r==='health'){openHealth();return;} if(r==='diagnostics'){openDiagnostics();return;} if(r==='settings'){openMaint();return;} if(r==='repository-install'){openRepositoryInstall();return;} if(r==='installer-logs'){openInstallerLogs();return;} if(r.startsWith('logs/')){openLogs(decodeURIComponent(r.slice(5)));return;} }
 window.addEventListener('popstate',applyRoute);
 
 const OPERATION_TTL = { success: 12000, failed: 30000 };

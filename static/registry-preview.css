@@ -41,3 +41,17 @@
 .operation-output{max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;margin:10px 0 0;padding:8px;border-radius:6px;background:rgba(0,0,0,.18)}
 .operation-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 @media(max-width:600px){.instance-details-head,.instance-details-dialog .details{padding:12px}.operations-toolbar{flex-wrap:wrap}}
+
+/* Updates uses the existing integration-row design. */
+.updates-check-status{min-height:18px;margin:0 0 12px}
+.updates-check-status.warn{color:var(--amber)}
+#updatesRows .integration-row-main{min-height:100px;flex-wrap:nowrap}
+#updatesRows .integration-row-state{min-height:0;align-self:stretch}
+#updatesRows .integration-row-head{padding-right:0}
+#updatesRows .integration-row-content{overflow:hidden}
+#updatesRows .integration-row-sub{white-space:normal;overflow-wrap:anywhere}
+#updatesRows .integration-row-actions{align-self:center;padding:12px 18px 12px 0;flex:none;width:auto}
+#updatesRows .update-version-arrow{color:var(--muted)}
+#updatesRows .update-target{color:var(--yellow)}
+@media(max-width:720px){#updatesRows .integration-row-main{flex-wrap:wrap;gap:0}#updatesRows .integration-row-actions{padding:0 12px 12px 26px;width:100%;justify-content:flex-start}}
+@media(max-width:420px){.workspace-nav .tab{padding:8px 10px}.workspace-nav .tab .count{margin-left:4px}}

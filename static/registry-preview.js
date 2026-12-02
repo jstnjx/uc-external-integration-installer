@@ -38,6 +38,7 @@
   const historyKey = 'uc_operation_history_v1';
   const list = $('operationList'), drawer = $('operationDrawer');
   let filter = 'all', polling = false, previousServerIds = new Set(), initialized = false;
+  window.activeIntegrationJobs = new Set();
   const toolbar = document.createElement('div');
   toolbar.className = 'operations-toolbar';
   toolbar.innerHTML = '<div role="group" aria-label="Filter operations"><button data-filter="all" aria-pressed="true">All</button><button data-filter="active" aria-pressed="false">Active</button><button data-filter="failed" aria-pressed="false">Failed</button></div><button class="btn btn-line btn-sm" id="clearOperationHistory">Clear completed</button>';
@@ -124,6 +125,7 @@
     polling=true;
     try{
       const jobs=await api('/api/jobs');
+      window.activeIntegrationJobs = new Set(jobs.filter(j=>j.status==='running').map(j=>j.integration_id));
       let changed=false;
       const ids=new Set(jobs.map(j=>j.id));
       for(const j of jobs){
@@ -142,6 +144,7 @@
         if(o?.status==='running'&&!ids.has(id)&&Date.now()-o.createdAt>10000){o.status='failed';o.phase='Interrupted';o.lines=['Operation no longer exists on the server. Check container status.'];}
       }
       previousServerIds=ids;initialized=true;save();renderOperations();
+      if(typeof renderUpdates==='function')renderUpdates();
       if(changed)refreshInstalledData(true);
     }catch(e){/* Retain the last known status during transient disconnections. */}
     finally{polling=false;}

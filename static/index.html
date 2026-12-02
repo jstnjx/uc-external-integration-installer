@@ -65,6 +65,8 @@
         <span class="count" id="installedCount"></span></button>
 <button class="tab" id="tabBrowseBtn" onclick="switchTab('browse')">Browse
         <span class="count" id="browseCount"></span></button>
+<button class="tab" id="tabUpdatesBtn" onclick="switchTab('updates')">Updates
+        <span class="count" id="updatesCount"></span></button>
 </div>
 <div class="workspace-hint" id="workspaceHint">Operate containers, versions, registration, and runtime health.</div>
 </div>
@@ -101,6 +103,14 @@
 <div class="bulk-bar" id="bulkBar"><button class="btn btn-line btn-sm" id="selectVisibleBtn" onclick="toggleVisibleInstalledSelection()">Select visible</button><span id="bulkCount">0 selected</span><div class="spacer"></div><button class="btn btn-line btn-sm" onclick="bulkLifecycle('start')">Start</button><button class="btn btn-line btn-sm" onclick="bulkLifecycle('stop')">Stop</button><button class="btn btn-line btn-sm" onclick="bulkLifecycle('restart')">Restart</button><button class="btn btn-line btn-sm" onclick="bulkRegister()">Register</button><button class="btn btn-line btn-sm" onclick="bulkAutoUpdate(true)">Enable auto-update</button><button class="btn btn-line btn-sm" onclick="bulkAutoUpdate(false)">Disable auto-update</button><button class="btn btn-danger btn-sm" onclick="bulkRemove()">Remove</button></div>
 <div class="rows" id="installedRows"></div>
 <dialog id="instanceDetailsDialog" class="instance-details-dialog" aria-labelledby="instanceDetailsTitle"><div class="instance-details-head"><div><h2 id="instanceDetailsTitle" class="integration-row-title"></h2><p id="instanceDetailsSubtitle" class="integration-row-sub"></p></div><button class="btn btn-line" onclick="document.getElementById('instanceDetailsDialog').close()" aria-label="Close details">Close</button></div><div id="instanceDetailsBody" class="details"></div></dialog>
+</section>
+<section id="updates" style="display:none">
+<div class="section-head">
+<div><h3>Integration updates</h3><p>Review and install newer versions of your installed integrations.</p></div>
+<div class="section-actions"><button class="btn btn-line" id="refreshUpdatesBtn" onclick="refreshIntegrationUpdates()"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> Check for updates</button></div>
+</div>
+<p class="hint updates-check-status" id="updatesCheckStatus" role="status" aria-live="polite"></p>
+<div class="rows" id="updatesRows"></div>
 </section>
 </div><div class="workspace-panel" data-workspace-panel="true" id="cfgBack">
 <div class="workspace-view">
@@ -462,8 +472,8 @@
 <button class="back-to-top" id="backToTop" type="button" aria-label="Back to top" title="Back to top" onclick="scrollToTop()"><span class="material-symbols-outlined" aria-hidden="true">arrow_upward</span></button>
 <div id="toasts"></div>
 <script src="/static/api.js?v=5.9.3-registry-preview"></script>
-<script src="/static/app.js?v=5.9.3-registry-preview"></script>
-<script src="/static/navigation.js?v=5.9.3-registry-preview"></script>
+<script src="/static/app.js?v=5.9.4-registry-preview"></script>
+<script src="/static/navigation.js?v=5.9.4-registry-preview"></script>
 <script src="/static/dialogs.js?v=5.9.3-registry-preview"></script>
 <script src="/static/logs.js?v=5.9.3-registry-preview"></script>
 <script src="/static/installed.js?v=5.9.3-registry-preview"></script>
@@ -472,7 +482,8 @@
 <script src="/static/operations.js?v=5.9.3-registry-preview"></script>
 <script src="/static/enhancements.js?v=5.9.3-registry-preview"></script>
 <script src="/static/health.js?v=5.9.3-registry-preview"></script>
-<link rel="stylesheet" href="/static/registry-preview.css?v=1">
-<script src="/static/registry-preview.js?v=1"></script>
+<link rel="stylesheet" href="/static/registry-preview.css?v=2">
+<script src="/static/registry-preview.js?v=2"></script>
+<script src="/static/updates.js?v=1"></script>
 </body>
 </html>

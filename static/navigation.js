@@ -19,9 +19,9 @@
     if(e.key==='Escape'){ closeMenus(); if(window.SELECTED_INSTALLED?.size){SELECTED_INSTALLED.clear();renderInstalled();} return; }
     if(typing) return;
     if(e.key==='/'){e.preventDefault();(($('installedSearch')&&TAB==='installed')?$('installedSearch'):$('searchInput'))?.focus();return;}
-    if(e.key.toLowerCase()==='r'){e.preventDefault(); if(TAB==='installed')loadInstalled(); else if(TAB==='browse')loadRegistry(true); else if(location.hash.includes('logs'))refreshLogs();return;}
+    if(e.key.toLowerCase()==='r'){e.preventDefault(); if(TAB==='installed')loadInstalled(); else if(TAB==='browse')loadRegistry(true); else if(TAB==='updates'&&typeof refreshIntegrationUpdates==='function')refreshIntegrationUpdates(); else if(location.hash.includes('logs'))refreshLogs();return;}
     if(e.key.toLowerCase()==='g'){chord='g';clearTimeout(chordTimer);chordTimer=setTimeout(()=>chord='',900);return;}
-    if(chord==='g'){chord=''; const k=e.key.toLowerCase(); if(k==='b')switchTab('browse'); if(k==='i')switchTab('installed'); if(k==='l')openInstallerLogs(); if(k==='s')openMaint();}
-    if(e.key==='?'){window.uiInfo?.({title:'Keyboard shortcuts',message:'/  Focus search\ng b  Browse\ng i  Installed\ng l  Logs\ng s  Settings\nr  Refresh current page\nEsc  Close menus or clear selection'});}
+    if(chord==='g'){chord=''; const k=e.key.toLowerCase(); if(k==='b')switchTab('browse'); if(k==='i')switchTab('installed'); if(k==='u')switchTab('updates'); if(k==='l')openInstallerLogs(); if(k==='s')openMaint();}
+    if(e.key==='?'){window.uiInfo?.({title:'Keyboard shortcuts',message:'/  Focus search\ng b  Browse\ng i  Installed\ng u  Updates\ng l  Logs\ng s  Settings\nr  Refresh current page\nEsc  Close menus or clear selection'});}
   });
 })();
