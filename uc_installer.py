@@ -4850,6 +4850,447 @@ if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
+
+# ---- Native-to-external entity migration -----------------------------------
+# Never delete the source driver. Apply only documented Core API configuration
+# patches, preserving a private backup and write-ahead recovery journal.
+import hashlib
+from urllib.parse import quote as _migration_quote
+
+_migration_lock = threading.Lock()
+MIGRATION_DIR = DATA_DIR / "migrations"
+
+
+def _migration_path(value):
+    return _migration_quote(str(value), safe="")
+
+
+def _migration_get(remote, path):
+    response = remote_request(remote, "GET", path, timeout=30)
+    response.raise_for_status()
+    return response.json()
+
+
+def _migration_list(remote, path, paginated=True):
+    if not paginated:
+        data = _migration_get(remote, path)
+        if not isinstance(data, list):
+            raise RuntimeError(f"Expected list from {path}")
+        return data
+    result = []
+    for page in range(1, 101):
+        response = remote_request(remote, "GET", f"{path}{'&' if '?' in path else '?'}limit=100&page={page}", timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, list):
+            raise RuntimeError(f"Expected list from {path}")
+        result.extend(data)
+        total = response.headers.get("Pagination-Count")
+        if total is not None and len(result) >= int(total):
+            return result
+        if not data or (total is None and len(data) < 100):
+            if total is not None and len(result) != int(total):
+                raise RuntimeError(f"Incomplete pagination at {path}")
+            return result
+    raise RuntimeError(f"Pagination safety limit exceeded at {path}")
+
+
+def _migration_entities(remote):
+    return _migration_list(remote, "/entities")
+
+
+def _migration_inventory(remote):
+    drivers = {d["driver_id"]: d for d in _migration_list(remote, "/intg/drivers")}
+    instances = _migration_list(remote, "/intg/instances")
+    entities = _migration_entities(remote)
+    out = []
+    for instance in instances:
+        iid = instance["integration_id"]
+        driver = drivers.get(instance["driver_id"], {})
+        out.append({"integration_id": iid, "driver_id": instance["driver_id"],
+                    "driver_type": driver.get("driver_type", "UNKNOWN"),
+                    "name": instance.get("name", iid),
+                    "entities": [{"entity_id": e["entity_id"], "entity_type": e.get("entity_type"),
+                                  "name": e.get("name"), "features": e.get("features", []),
+                                  "device_class": e.get("device_class")}
+                                 for e in entities if e.get("integration_id") == iid]})
+    return out
+
+
+def _migration_replace(value, mapping):
+    """Replace exact identifiers, never substrings or command IDs."""
+    if isinstance(value, str):
+        return mapping.get(value, value)
+    if isinstance(value, list):
+        return [_migration_replace(x, mapping) for x in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, child in value.items():
+            dest = mapping.get(key, key)
+            if dest in result:
+                raise ValueError(f"Reference key collision: {dest}")
+            result[dest] = _migration_replace(child, mapping)
+        return result
+    return value
+
+
+def _migration_hits(value, ids):
+    """Locate exact references and potential embedded references conservatively."""
+    if isinstance(value, str):
+        return {x for x in ids if x == value or (x in value and
+                re.search(r"(?<![a-zA-Z0-9_.-])" + re.escape(x) + r"(?![a-zA-Z0-9_.-])", value))}
+    if isinstance(value, list):
+        return set().union(*(_migration_hits(x, ids) for x in value)) if value else set()
+    if isinstance(value, dict):
+        return _migration_hits(list(value.keys()) + list(value.values()), ids)
+    return set()
+
+
+def _migration_compatible(old, new):
+    return (old.get("entity_type") == new.get("entity_type") and
+            set(old.get("features") or []).issubset(new.get("features") or []))
+
+
+def _migration_suggest(source, target):
+    def names(e):
+        name = e.get("name") or {}
+        return {str(v).strip().casefold() for v in (name.values() if isinstance(name, dict) else [name])}
+    def suffix(e, instance):
+        eid = e["entity_id"]
+        prefix = instance["integration_id"] + "."
+        return eid[len(prefix):] if eid.startswith(prefix) else eid
+    result = {}
+    for old in source["entities"]:
+        candidates = [e for e in target["entities"] if _migration_compatible(old, e)]
+        exact = [e for e in candidates if suffix(e, target) == suffix(old, source)]
+        matches = exact or [e for e in candidates if names(old) & names(e)]
+        if len(matches) == 1:
+            result[old["entity_id"]] = matches[0]["entity_id"]
+    # No automatic many-to-one mapping.
+    return {k: v for k, v in result.items() if list(result.values()).count(v) == 1}
+
+
+def _migration_option_payload(data, kind):
+    options = data.get("options") or {}
+    fields = ("sequences", "touch_slider", "voice_assistant") if kind == "activity" else ("sequence",)
+    result = {k: options[k] for k in fields if k in options}
+    if "included_entities" in options:
+        result["entity_ids"] = [x["entity_id"] if isinstance(x, dict) else x
+                                for x in options["included_entities"]]
+    elif "entity_ids" in options:
+        result["entity_ids"] = options["entity_ids"]
+    return {"options": result}
+
+
+def _migration_read_payload(remote, operation):
+    value = _migration_get(remote, operation["path"])
+    kind = operation["kind"]
+    if kind in ("activity", "macro"):
+        payload = _migration_option_payload(value, kind)
+        return {"options": {k: payload["options"].get(k) for k in operation["before"]["options"]}}
+    if kind == "buttons":
+        return value
+    return {k: value.get(k) for k in operation["before"]}
+
+
+def _migration_plan(remote, source_id, target_id, mapping=None):
+    inventory = {x["integration_id"]: x for x in _migration_inventory(remote)}
+    source, target = inventory.get(source_id), inventory.get(target_id)
+    if not source or not target or source_id == target_id:
+        raise ValueError("Select distinct source and target integration instances")
+    if source["driver_type"].upper() not in ("LOCAL", "CUSTOM") or target["driver_type"].upper() != "EXTERNAL":
+        raise ValueError("Source must be on the Remote and target must be an external driver")
+    originals = {e["entity_id"]: e for e in source["entities"]}
+    replacements = {e["entity_id"]: e for e in target["entities"]}
+    if not originals:
+        raise ValueError("Source has no configured entities")
+    mapping = _migration_suggest(source, target) if mapping is None else mapping
+    mapping = {k: v for k, v in mapping.items() if v}
+    if (set(mapping) - set(originals) or set(mapping.values()) - set(replacements)
+            or len(set(mapping.values())) != len(mapping)):
+        raise ValueError("Mapping must be one-to-one between the selected integrations")
+    for old, new in mapping.items():
+        if not _migration_compatible(originals[old], replacements[new]):
+            raise ValueError(f"Incompatible entity type or missing features: {old} -> {new}")
+    ids = set(originals)
+    blockers = [f"Unmapped entity: {eid}" for eid in sorted(ids - set(mapping))]
+    operations = []
+    usage = []
+
+    def add(path, label, before, kind="fields", method="PATCH", editable=True):
+        hits = _migration_hits(before, ids)
+        if not hits:
+            return
+        usage.append({"path": path, "label": label, "entities": sorted(hits)})
+        if not editable:
+            blockers.append(f"Read-only references at {path}")
+            return
+        after = _migration_replace(before, mapping)
+        if _migration_hits(after, ids):
+            blockers.append(f"Unresolved or embedded references at {path}")
+        if before != after:
+            operations.append({"path": path, "label": label, "before": before,
+                               "after": after, "kind": kind, "method": method})
+
+    for profile in _migration_list(remote, "/profiles", False):
+        base = "/profiles/" + _migration_path(profile["profile_id"])
+        for page in _migration_list(remote, base + "/pages", False):
+            add(base + "/pages/" + _migration_path(page["page_id"]), "Profile page",
+                {"items": page.get("items", [])})
+        for group in _migration_list(remote, base + "/groups", False):
+            add(base + "/groups/" + _migration_path(group["group_id"]), "Profile group",
+                {"entities": group.get("entities", [])})
+
+    for plural, kind in (("activities", "activity"), ("macros", "macro"), ("remotes", "remote")):
+        for summary in _migration_list(remote, "/" + plural):
+            eid = summary["entity_id"]
+            if eid in ids:
+                continue
+            path = "/" + plural + "/" + _migration_path(eid)
+            detail = _migration_get(remote, path)
+            opt = detail.get("options") or {}
+            editable = opt.get("editable", True) is not False
+            if kind in ("activity", "macro"):
+                before = _migration_option_payload(detail, kind)
+                add(path, kind.title() + " sequences and options", before, kind, editable=editable)
+                unknown = {k: v for k, v in opt.items() if k not in (
+                    "included_entities", "entity_ids", "sequence", "sequences", "touch_slider",
+                    "voice_assistant", "button_mapping", "user_interface")}
+                if _migration_hits(unknown, ids):
+                    blockers.append(f"Unsupported option reference at {path}")
+            elif _migration_hits({k:v for k,v in opt.items() if k not in ("button_mapping", "user_interface")}, ids):
+                blockers.append(f"Unsupported remote entity option reference at {path}")
+            if kind in ("activity", "remote"):
+                add(path + "/buttons", kind.title() + " physical buttons",
+                    _migration_get(remote, path + "/buttons"), "buttons", "POST", editable)
+                ui = _migration_get(remote, path + "/ui")
+                if not isinstance(ui, dict) or not isinstance(ui.get("pages", []), list):
+                    raise RuntimeError(f"Unexpected UI response at {path}")
+                for page in ui.get("pages", []):
+                    add(path + "/ui/pages/" + _migration_path(page["page_id"]), kind.title() + " UI widgets",
+                        {"items": page.get("items", [])}, editable=editable)
+                if _migration_hits({k:v for k,v in ui.items() if k != "pages"}, ids):
+                    blockers.append(f"Unsupported UI reference at {path}")
+
+    # Other entity-defined options may be private driver configuration. Never
+    # guess how to rewrite them; surface these as blockers instead.
+    for entity in _migration_entities(remote):
+        if entity["entity_id"] in ids or entity.get("entity_type") in ("activity", "macro", "remote"):
+            continue
+        if _migration_hits(entity.get("options", {}), ids):
+            blockers.append(f"Reference in unsupported entity options: {entity['entity_id']}")
+    for path in ("/cfg/voice_control", "/cfg/webview"):
+        response = remote_request(remote, "GET", path, timeout=20)
+        if response.status_code in (404, 405, 501):
+            continue  # older firmware lacks the setting
+        response.raise_for_status()
+        if _migration_hits(response.json(), ids):
+            blockers.append(f"Reference in global configuration: {path}")
+    for group in _migration_list(remote, "/activity_groups"):
+        if _migration_hits(group, ids):
+            blockers.append(f"Reference in activity group {group.get('group_id')}")
+
+    # Activity/macro included entity membership must contain both old and new
+    # IDs while dependent button and UI references are being switched.
+    staged, middle, final = [], [], []
+    for op in operations:
+        if op["kind"] not in ("activity", "macro"):
+            middle.append(op)
+            continue
+        before, after = op["before"], op["after"]
+        old_ids = before["options"].get("entity_ids")
+        if old_ids is None:
+            blockers.append(f"Missing included entity membership at {op['path']}")
+            continue
+        union = list(dict.fromkeys(old_ids + after["options"]["entity_ids"]))
+        interim = {"options": {**before["options"], "entity_ids": union}}
+        next_state = {"options": {**after["options"], "entity_ids": union}}
+        if before != interim:
+            staged.append({**op, "after": interim})
+        if interim != next_state:
+            middle.append({**op, "before": interim, "after": next_state})
+        if next_state != after:
+            final.append({**op, "before": next_state})
+    operations = staged + middle + final
+    plan = {"source": source_id, "target": target_id, "mapping": mapping,
+            "usage": usage, "blockers": sorted(set(blockers)), "operations": operations}
+    plan["digest"] = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return plan
+
+
+def _migration_write_private(path, content):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path.with_suffix(path.suffix + ".tmp"), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    path.with_suffix(path.suffix + ".tmp").replace(path)
+
+
+def _migration_journal(path, data):
+    _migration_write_private(path, json.dumps(data, indent=2).encode())
+
+
+def _migration_backup(remote, destination):
+    response = remote_request(remote, "POST", "/system/backup/export",
+                              {"custom_integrations": True}, timeout=30)
+    if response.status_code in (404, 405, 501):
+        # Do not silently downgrade to a backup excluding custom integrations.
+        raise RuntimeError("Firmware must support full backup export jobs including custom integrations")
+    response.raise_for_status()
+    backup_job = response.json()["job_id"]
+    path = "/system/backup/jobs/" + _migration_path(backup_job)
+    deadline = time.monotonic() + 900
+    while time.monotonic() < deadline:
+        status = _migration_get(remote, path)
+        if status["state"] == "COMPLETED":
+            archive = remote_request(remote, "GET", path + "/archive", timeout=180)
+            archive.raise_for_status()
+            if not archive.content:
+                raise RuntimeError("Remote returned an empty backup")
+            _migration_write_private(destination, archive.content)
+            return
+        if status["state"] != "RUNNING":
+            raise RuntimeError("Remote backup failed")
+        time.sleep(2)
+    raise RuntimeError("Remote backup timed out")
+
+
+def _migration_patch(remote, op, data):
+    response = remote_request(remote, op["method"], op["path"], data, timeout=30)
+    response.raise_for_status()
+
+
+def _migration_run(remote, plan, job):
+    folder = MIGRATION_DIR / job.id
+    journal = folder / "journal.json"
+    data = {"remote_id": remote["id"], "plan": plan, "status": "backing_up", "attempted": []}
+    try:
+        job.stage(5, "Backing up Remote")
+        _migration_journal(journal, data)
+        _migration_backup(remote, folder / "remote-backup.tar.gz")
+        job.stage(20, "Validating configuration")
+        latest = _migration_plan(remote, plan["source"], plan["target"], plan["mapping"])
+        if latest["digest"] != plan["digest"] or latest["blockers"]:
+            raise RuntimeError("Remote configuration changed since preview; generate a new plan")
+        data["status"] = "applying"
+        _migration_journal(journal, data)
+        for i, op in enumerate(plan["operations"]):
+            if _migration_read_payload(remote, op) != op["before"]:
+                raise RuntimeError(f"Configuration changed at {op['path']}")
+            data["attempted"].append(i)
+            _migration_journal(journal, data)
+            job.stage(25 + int(60 * i / max(1, len(plan["operations"]))), op["label"])
+            _migration_patch(remote, op, op["after"])
+            if _migration_read_payload(remote, op) != op["after"]:
+                raise RuntimeError(f"Read-back verification failed at {op['path']}")
+        job.stage(90, "Scanning remaining references")
+        remaining = _migration_plan(remote, plan["source"], plan["target"], plan["mapping"])
+        if remaining["usage"] or remaining["blockers"]:
+            raise RuntimeError("Remaining references detected; migration not complete")
+        data["status"] = "completed"
+        _migration_journal(journal, data)
+        job.finish("success", "Migration verified. Original integration retained; test the Remote before removing it.")
+    except Exception as exc:
+        failed = []
+        for i in reversed(data["attempted"]):
+            op = plan["operations"][i]
+            try:
+                current = _migration_read_payload(remote, op)
+                if current == op["before"]:
+                    continue
+                if current != op["after"]:
+                    raise RuntimeError("Configuration no longer matches journal")
+                _migration_patch(remote, op, op["before"])
+                if _migration_read_payload(remote, op) != op["before"]:
+                    raise RuntimeError("Rollback verification failed")
+            except Exception:
+                failed.append(op["path"])
+        data["status"] = "recovery_required" if failed else "rolled_back"
+        data["rollback_failures"] = failed
+        _migration_journal(journal, data)
+        job.finish("error", f"Migration failed: {exc}. " +
+                   ("Manual recovery required; use saved Remote backup." if failed else "Changes rolled back."))
+    finally:
+        _migration_lock.release()
+
+
+class MigrationBody(BaseModel):
+    source: str
+    target: str
+    mapping: dict[str, str] | None = None
+    digest: str | None = None
+    confirmed: bool = False
+
+
+@app.get("/api/remotes/{rid}/migration/inventory", dependencies=[Depends(require_token)])
+def api_migration_inventory(rid: str):
+    try:
+        return _migration_inventory(_get_remote_or_404(rid))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"Could not read Remote inventory: {exc}")
+
+
+@app.post("/api/remotes/{rid}/migration/preview", dependencies=[Depends(require_token)])
+def api_migration_preview(rid: str, body: MigrationBody):
+    try:
+        plan = _migration_plan(_get_remote_or_404(rid), body.source, body.target, body.mapping)
+        return {k:v for k,v in plan.items() if k != "operations"} | {"changes": len(plan["operations"])}
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(502, f"Could not scan Remote: {exc}")
+
+
+@app.post("/api/remotes/{rid}/migration/apply", dependencies=[Depends(require_token)])
+def api_migration_apply(rid: str, body: MigrationBody):
+    if not body.confirmed or not body.digest:
+        raise HTTPException(400, "A reviewed migration preview and explicit confirmation are required")
+    if not _migration_lock.acquire(blocking=False):
+        raise HTTPException(409, "Another migration is running")
+    try:
+        remote = _get_remote_or_404(rid)
+        plan = _migration_plan(remote, body.source, body.target, body.mapping)
+        if plan["digest"] != body.digest or plan["blockers"]:
+            raise HTTPException(409, "Migration preview is stale or has unresolved references")
+        job = new_job("migration", "remote-" + rid)
+        threading.Thread(target=_migration_run, args=(remote, plan, job), daemon=True).start()
+        return {"job_id": job.id}
+    except Exception:
+        _migration_lock.release()
+        raise
+
+
+@app.get("/api/migrations", dependencies=[Depends(require_token)])
+def api_migrations():
+    result = []
+    for path in sorted(MIGRATION_DIR.glob("*/journal.json"), reverse=True):
+        try:
+            data = json.loads(path.read_text())
+            result.append({"id": path.parent.name, "remote_id": data["remote_id"],
+                           "source": data["plan"]["source"], "target": data["plan"]["target"],
+                           "status": data["status"], "backup": (path.parent / "remote-backup.tar.gz").exists(),
+                           "rollback_failures": data.get("rollback_failures", [])})
+        except (ValueError, KeyError, OSError):
+            continue
+    return result
+
+
+@app.get("/api/migrations/{mid}/backup", dependencies=[Depends(require_token)])
+def api_migration_backup(mid: str):
+    if not re.fullmatch(r"[a-f0-9]{12}", mid):
+        raise HTTPException(404, "Unknown migration")
+    path = MIGRATION_DIR / mid / "remote-backup.tar.gz"
+    if not path.is_file():
+        raise HTTPException(404, "Backup unavailable")
+    return FileResponse(path, filename=f"remote-migration-{mid}.tar.gz")
+
+
 @app.get("/")
 def index():
     index_file = STATIC_DIR / "index.html"

@@ -1,0 +1,9 @@
+# Native-to-external migration (development preview)
+
+1. Install the external counterpart and register it with the same Remote. Complete its setup and configure the replacement entities before migration.
+2. Open **Migrate from Remote**. Select the local/custom source and external target. Suggest mappings or map entities manually. Only same-type entities with at least the source feature set are accepted.
+3. Scan references and review every affected object. The migration refuses unmapped entities, unsupported references, incomplete reads and stale plans.
+4. Keep the Remote awake, docked and idle. Start migration; a full Core API backup export job (including custom integrations) is required. This interrupts integrations briefly. Older firmware without export jobs is not supported by this preview.
+5. The installer writes documented configuration patches, verifies read-back, scans again, and attempts reverse-order rollback on failure. The original source is never deleted automatically. Test the new integration before manually removing the source. Save the backup externally.
+
+Coverage: profiles/pages/groups, activity/macro included entities and sequences, activity touch-slider/voice settings, activity/remote physical buttons and UI widgets. Unsupported options, embedded IDs and selected global configuration references block migration rather than being silently rewritten. Private integration configurations, third-party apps and opaque scripts are outside the Core API and require manual review. Type/feature matching does not guarantee every driver-specific command parameter behaves identically. Do not edit the Remote during migration; there is no cross-client transactional API. Journals and backups are private files under the installer data directory. No automatic full-device restore is attempted; a failed rollback requires manual recovery. The source integration remains available throughout unless the Remote itself is being backed up.
