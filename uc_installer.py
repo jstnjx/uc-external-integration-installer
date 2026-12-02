@@ -2708,25 +2708,58 @@ def current_commit() -> dict[str, Any]:
     return {"sha": full, "short": full[:7], "date": date, "subject": subject, "ref": ref, "ref_type": ref_type}
 
 
+def git_remote_refs(repo: str, *patterns: str) -> list[tuple[str, str]]:
+    """Read refs via Git transport, independent of GitHub REST quotas."""
+    proc = subprocess.run(["git", "ls-remote", "--refs", repo, *patterns],
+                          capture_output=True, text=True, timeout=30,
+                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if proc.returncode:
+        raise RuntimeError("Could not read repository refs using Git")
+    refs = []
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and re.fullmatch(r"[a-f0-9]{40,64}", parts[0]):
+            refs.append((parts[0], parts[1]))
+    return refs
+
+
 def latest_commit() -> dict[str, Any]:
-    api = f"https://api.github.com/repos/{_owner_repo_from_url(update_repo())}/commits/{update_branch()}"
-    resp = httpx.get(
-        api,
-        headers=github_headers(),
-        timeout=15.0,
-        follow_redirects=False,
-    )
-    resp.raise_for_status()
-    j = resp.json()
-    return {
-        "sha": j["sha"],
-        "short": j["sha"][:7],
-        "date": j.get("commit", {}).get("committer", {}).get("date"),
-        "subject": (j.get("commit", {}).get("message", "") or "").splitlines()[0],
-    }
+    ref = "refs/heads/" + update_branch()
+    rows = git_remote_refs(update_repo(), ref, "refs/tags/" + update_branch())
+    sha = next((sha for sha, name in rows if name == ref), None)
+    if sha is None:
+        sha = next((sha for sha, name in rows if name == "refs/tags/" + update_branch()), None)
+    if sha is None:
+        raise RuntimeError("Configured update branch or tag does not exist")
+    return {"sha": sha, "short": sha[:7], "date": None, "subject": "", "ref": update_branch()}
+
+_self_update_cache: dict[tuple, tuple[float, Any, Exception | None]] = {}
+_self_update_cache_lock = threading.Lock()
 
 
+def self_update_cached(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        key = (fn.__name__, update_repo(), update_branch(), bool(load_settings().get("dev_builds")), bool(load_settings().get("github_token")), args)
+        with _self_update_cache_lock:
+            cached = _self_update_cache.get(key)
+            if cached and time.monotonic() - cached[0] < 120:
+                if cached[2]:
+                    raise cached[2]
+                return cached[1]
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as exc:
+            with _self_update_cache_lock:
+                _self_update_cache[key] = (time.monotonic(), None, exc)
+            raise
+        with _self_update_cache_lock:
+            _self_update_cache[key] = (time.monotonic(), result, None)
+        return result
+    return wrapped
 
+
+@self_update_cached
 def latest_release() -> dict[str, Any] | None:
     owner_repo = _owner_repo_from_url(update_repo())
     resp = httpx.get(
@@ -2785,13 +2818,15 @@ def do_update(job: Job, ref: str | None = None) -> None:
             if _git("remote", "add", "origin", update_repo()).returncode != 0:
                 _run_git_logged(job, "remote", "set-url", "origin", update_repo())
 
-        _run_git_logged(job, "fetch", "--depth", "1", "origin", fetch_target)
+        _run_git_logged(job, "fetch", "--depth", "1", update_repo(), fetch_target)
         _run_git_logged(job, "reset", "--hard", "FETCH_HEAD")
 
         ref_type, stored_ref = _target_type(requested)
         if ref_type == "commit" and branch_for_commit:
             stored_ref = f"{branch_for_commit}@{fetch_target[:7]}"
         save_settings({"installed_update_ref": stored_ref, "installed_update_type": ref_type})
+        with _self_update_cache_lock:
+            _self_update_cache.clear()
 
         cur = current_commit()
         job.log(f"Now at {cur['short']} — {cur['subject']}")
@@ -2944,85 +2979,80 @@ def health() -> dict[str, Any]:
 def api_update_status() -> dict[str, Any]:
     cur = current_commit()
     settings = load_settings()
+    dev = bool(settings.get("dev_builds", False))
     info: dict[str, Any] = {
-        "repo": update_repo(),
-        "branch": update_branch(),
-        "service": service_unit_val(),
-        "is_git": _is_git_repo(),
-        "service_restartable": _can_restart_service(),
-        "current": cur,
-        "dev_builds": bool(settings.get("dev_builds", False)),
+        "repo": update_repo(), "branch": update_branch(), "service": service_unit_val(),
+        "is_git": _is_git_repo(), "service_restartable": _can_restart_service(),
+        "current": cur, "dev_builds": dev, "latest": None, "latest_release": None,
+        "update_available": False, "error": None, "warning": None,
     }
+    # Development checks do not depend on the releases endpoint at all.
+    if not dev:
+        try:
+            release = latest_release()
+            info["latest_release"] = release
+            if release:
+                info["update_available"] = cur.get("ref_type") != "tag" or cur.get("ref") != release.get("tag")
+                return info
+        except Exception:
+            info["warning"] = "GitHub release metadata unavailable. Git refs are still available; verify the selected tag before installing."
+            # Do not advertise a development branch as a stable release.
+            return info
     try:
-        release = latest_release()
-        latest = latest_commit()
-        info["latest_release"] = release
-        info["latest"] = latest
-        if release and not settings.get("dev_builds", False):
-            info["update_available"] = cur.get("ref_type") != "tag" or cur.get("ref") != release.get("tag")
-        else:
-            info["update_available"] = (cur["sha"] != latest["sha"]) if cur["sha"] else True
-        info["error"] = None
-    except Exception as exc:  # noqa: BLE001
-        info["latest"] = None
-        info["latest_release"] = None
-        info["update_available"] = False
-        info["error"] = f"Could not reach GitHub: {exc}"
+        info["latest"] = latest_commit()
+        info["update_available"] = cur.get("sha") != info["latest"]["sha"]
+    except Exception as exc:
+        info["error"] = str(exc)
     return info
 
-
 @app.get("/api/update/builds", dependencies=[Depends(require_token)])
+@self_update_cached
 def api_update_builds() -> dict[str, Any]:
-    """Return release tags first. Branches and individual branch commits are
-    only exposed when the Dev builds setting is enabled."""
-    owner_repo = _owner_repo_from_url(update_repo())
-    headers = {"User-Agent": "uc-external-integration-installer", "Accept": "application/vnd.github+json"}
+    """List Git refs even when release metadata cannot be retrieved."""
+    dev = bool(load_settings().get("dev_builds", False))
     refs: list[dict[str, Any]] = []
-    error = None
-    settings = load_settings()
-    dev_builds = bool(settings.get("dev_builds", False))
+    warnings = []
     try:
-        with httpx.Client(timeout=15.0, follow_redirects=True, headers=headers) as cl:
-            releases = cl.get(f"https://api.github.com/repos/{owner_repo}/releases?per_page=100")
-            if releases.status_code < 400:
-                for rel in releases.json():
-                    tag = rel.get("tag_name")
-                    if tag:
-                        refs.append({"type": "tag", "name": tag, "value": tag, "label": rel.get("name") or tag,
-                                     "date": rel.get("published_at"), "prerelease": bool(rel.get("prerelease"))})
-            else:
-                tags = cl.get(f"https://api.github.com/repos/{owner_repo}/tags?per_page=100")
-                if tags.status_code < 400:
-                    for tg in tags.json():
-                        name = tg.get("name")
-                        if name:
-                            refs.append({"type": "tag", "name": name, "value": name, "label": name})
-            if dev_builds:
-                branches = cl.get(f"https://api.github.com/repos/{owner_repo}/branches?per_page=100")
-                if branches.status_code < 400:
-                    for br in branches.json():
-                        branch = br.get("name", "")
-                        if not branch:
-                            continue
-                        head_sha = (br.get("commit") or {}).get("sha", "")
-                        refs.append({"type": "branch", "name": branch, "value": branch, "label": f"{branch} · latest", "sha": head_sha})
-                        commits = cl.get(f"https://api.github.com/repos/{owner_repo}/commits?sha={urllib.parse.quote(branch)}&per_page=30")
-                        if commits.status_code >= 400:
-                            continue
-                        for index, commit in enumerate(commits.json()):
-                            sha = commit.get("sha", "")
-                            meta = commit.get("commit", {})
-                            message = (meta.get("message") or "").splitlines()[0]
-                            date = (meta.get("committer") or {}).get("date")
-                            if sha:
-                                refs.append({"type": "commit", "name": sha[:7], "value": f"commit:{branch}:{sha}",
-                                             "branch": branch, "sha": sha, "label": message or sha[:7],
-                                             "date": date, "branch_head": index == 0})
-    except Exception as exc:  # noqa: BLE001
-        error = f"Could not reach GitHub: {exc}"
+        rows = git_remote_refs(update_repo(), "refs/heads/*", "refs/tags/*")
+        tags = [(sha, name.removeprefix("refs/tags/")) for sha, name in rows if name.startswith("refs/tags/")]
+        branches = [(sha, name.removeprefix("refs/heads/")) for sha, name in rows if name.startswith("refs/heads/")]
+        metadata = {}
+        # Git provides the selectable refs; REST only enriches tags.
+        if not dev:
+            try:
+                owner = _owner_repo_from_url(update_repo())
+                metadata = {r["tag_name"]: r for r in _gh(f"https://api.github.com/repos/{owner}/releases?per_page=100")
+                            if r.get("tag_name") and not r.get("draft")}
+            except Exception:
+                warnings.append("GitHub release metadata unavailable; showing version tags from Git.")
+        for sha, tag in sorted(tags, key=lambda x: _vkey(x[1]), reverse=True):
+            if not dev and not re.fullmatch(r"v?\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.-]+)?", tag):
+                continue
+            rel = metadata.get(tag, {})
+            if metadata and not dev and tag not in metadata:
+                continue
+            refs.append({"type": "tag", "name": tag, "value": tag, "sha": sha,
+                         "label": rel.get("name") or tag, "date": rel.get("published_at"),
+                         "prerelease": bool(rel.get("prerelease") or re.search(r"(?:alpha|beta|rc|pre|dev)", tag, re.I)),
+                         "verified_release": bool(rel)})
+        if dev:
+            for sha, name in sorted(branches, key=lambda x: x[1]):
+                refs.append({"type": "branch", "name": name, "value": name, "sha": sha, "label": f"{name} · latest"})
+                # Recent commits already fetched into the local checkout are available without REST.
+                local_ref = "refs/remotes/origin/" + name
+                result = _git("log", "-30", "--format=%H%x09%cI%x09%s", local_ref)
+                if result.returncode == 0:
+                    for line in result.stdout.splitlines():
+                        parts = line.split("\t", 2)
+                        if len(parts) == 3:
+                            commit, date, message = parts
+                            refs.append({"type": "commit", "name": commit[:7], "value": f"commit:{name}:{commit}",
+                                         "branch": name, "sha": commit, "label": message,
+                                         "date": date, "branch_head": commit == sha})
+    except Exception as exc:
+        warnings.append(str(exc))
     return {"repo": update_repo(), "configured_branch": update_branch(), "current": current_commit(),
-            "dev_builds": dev_builds, "refs": refs, "error": error}
-
+            "dev_builds": dev, "refs": refs, "error": "; ".join(warnings) or None}
 
 class UpdateBody(BaseModel):
     ref: str | None = None
@@ -4694,6 +4724,9 @@ def api_post_setup(body: SetupBody) -> dict[str, Any]:
     if body.dev_builds is not None:
         patch["dev_builds"] = bool(body.dev_builds)
     s = save_settings(patch)
+    if any(k in patch for k in ("update_repo", "update_branch", "dev_builds", "github_token")):
+        with _self_update_cache_lock:
+            _self_update_cache.clear()
     if any(k in patch for k in ("registry_url", "registry_api_key", "github_token")):
         global _registry_fetched
         _registry_fetched = 0

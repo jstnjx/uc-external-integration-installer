@@ -804,7 +804,8 @@ async function checkUpdate() {
   $('updInfo').textContent = 'checking…';
   await loadUpdateStatus();
   populateUpdate();
-  toast(UPD && UPD.update_available ? 'Update available' : 'Up to date', 'ok');
+  if (!UPD || UPD.error || UPD.warning) toast(UPD?.error || UPD?.warning || 'Update status unavailable', 'bad');
+  else toast(UPD.update_available ? 'Update available' : 'Up to date', 'ok');
 }
 function commitLine(c) {
   if (!c || !c.short) return '<span class="mono">unknown</span>';
@@ -819,6 +820,7 @@ function populateUpdate() {
   if (!UPD) { b.innerHTML = '<p class="hint">Status unavailable.</p>'; return; }
   let html = '';
   if (UPD.error) html += '<p style="color:var(--rose)">' + esc(UPD.error) + '</p>';
+  if (UPD.warning) html += '<p class="hint">' + esc(UPD.warning) + '</p>';
   html += '<div class="field"><label>Installed</label>' + commitLine(UPD.current) + '</div>';
   if (UPD.latest_release) {
     html += '<div class="field"><label>Latest release</label><span class="state-pill good">' + esc(UPD.latest_release.tag) + '</span>' +
@@ -827,7 +829,7 @@ function populateUpdate() {
     html += '<div class="field"><label>Latest on ' + esc(UPD.branch) + '</label>' + commitLine(UPD.latest) + '</div>';
   }
   if (UPD.update_available) html += '<p style="color:var(--amber);margin:0">An update is available.</p>';
-  else if (!UPD.error) html += '<p class="hint" style="margin:0">The installed version is current.</p>';
+  else if (!UPD.error && !UPD.warning) html += '<p class="hint" style="margin:0">The installed version is current.</p>';
   if (!UPD.dev_builds) html += '<p class="hint">Only release tags are shown. Enable <strong>Dev builds</strong> in Settings to select branches or individual commits.</p>';
   if (!UPD.service_restartable) html += '<p class="hint">The service cannot restart itself here. After updating, run <span class="mono">systemctl restart ' + esc(UPD.service) + '</span>.</p>';
   b.innerHTML = html;
@@ -844,7 +846,7 @@ function updateOptionHtml(ref, selectedValue) {
   const value = ref.value || ref.name;
   const selected = value === selectedValue || ref.name === selectedValue || ref.sha === selectedValue;
   let label = ref.name;
-  if (ref.type === 'tag') label = ref.name + (ref.prerelease ? ' · prerelease' : '');
+  if (ref.type === 'tag') label = ref.name + (ref.prerelease ? ' · prerelease' : '') + (ref.verified_release === false ? ' · Git tag' : '');
   if (ref.type === 'branch') label = ref.name + ' · latest';
   if (ref.type === 'commit') label = ref.name + ' · ' + (ref.label || 'commit') + (ref.branch_head ? ' · latest' : '');
   return '<option value="' + esc(value) + '" data-label="' + esc(ref.type === 'commit' ? ref.branch + ' @ ' + ref.name : ref.name) + '"' + (selected ? ' selected' : '') + '>' + esc(label) + '</option>';
@@ -857,6 +859,7 @@ async function loadBuilds() {
     const tags = (data.refs || []).filter(r => r.type === 'tag');
     const branches = (data.refs || []).filter(r => r.type === 'branch');
     const commits = (data.refs || []).filter(r => r.type === 'commit');
+    if (data.error) toast(data.error, 'bad');
     const current = data.current || UPD?.current || {};
     let selectedValue = current.ref || current.sha || '';
     if (current.ref_type === 'commit' && current.sha) selectedValue = current.sha;
