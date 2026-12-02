@@ -157,7 +157,7 @@ function renderBrowse() {
   items.forEach(it => {
     const isInstalled = inst.has(it.id);
     const card = document.createElement('div');
-    card.className = 'card' + (it.installable ? '' : ' disabled'); card.dataset.registryId=it.id;
+    card.className = 'card' + (it.installable ? '' : ' disabled');
     const badges = [];
     if (isInstalled) badges.push('<span class="badge installed">installed</span>');
     else if (it.official) badges.push('<span class="badge official">official</span>');
@@ -177,7 +177,7 @@ function renderBrowse() {
       '<p class="card-desc">' + esc(it.description || '') + '</p>' +
       (chips ? '<div class="chips">' + chips + '</div>' : '') +
       '<div class="card-foot"><div class="spacer"></div>' + action + '</div>';
-    const meta=it.metadata||{};const info=document.createElement('div');info.className='hint';info.textContent=[it.latest_version?'Latest '+it.latest_version:'',Array.isArray(meta.architectures)?meta.architectures.join(', '):'',meta.min_firmware?'Firmware '+meta.min_firmware:'',meta.min_api?'API '+meta.min_api:'',meta.verified===true?'Verified':''].filter(Boolean).join(' · ');if(info.textContent)card.querySelector('.card-foot')?.before(info);grid.appendChild(card);
+    grid.appendChild(card);
   });
 }
 

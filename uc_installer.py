@@ -887,13 +887,6 @@ def resolve_integration_entry(integration_id: str) -> dict[str, Any] | None:
     return registry_entry or installed_entry(integration_id)
 
 
-def runtime_entry_for_record(rec: dict[str, Any]) -> dict[str, Any]:
-    saved = entry_from_record(rec)
-    if external_runtime_profile(saved).get("isolated_identity"):
-        return saved
-    return resolve_integration_entry(rec.get("integration_id", rec.get("id"))) or saved
-
-
 def is_installable(entry: dict[str, Any]) -> bool:
     repo = (entry.get("repository") or "").strip()
     if not repo or not repo.startswith(("http://", "https://")):
@@ -1067,7 +1060,7 @@ def _fetch_repo_versions(owner: str, repo: str) -> list[dict[str, Any]]:
         releases = _gh(f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=30")
         out = [
             {"tag": r["tag_name"], "published_at": r.get("published_at"),
-             "prerelease": r.get("prerelease", False), "notes": r.get("body") or "", "url": r.get("html_url")}
+             "prerelease": r.get("prerelease", False)}
             for r in releases if r.get("tag_name") and not r.get("draft")
         ]
         if out:
@@ -1093,7 +1086,7 @@ def registry_versions(entry: dict[str, Any]) -> list[dict[str, Any]]:
                 tag = row.get("tag_name") or row.get("tag") or row.get("version")
                 if tag:
                     out.append({"tag": str(tag), "published_at": row.get("published_at"),
-                                "prerelease": pre, "notes": row.get("body") or row.get("release_notes") or "", "url": row.get("html_url")})
+                                "prerelease": pre})
     return sorted(out, key=lambda x: (_vkey(x["tag"]), x.get("published_at") or ""), reverse=True)
 
 
@@ -1145,8 +1138,6 @@ def version_gt(a: str, b: str) -> bool:
 
 
 def update_policy(rec: dict[str, Any]) -> dict[str, Any]:
-    if rec.get("inherit_update_policy"):
-        return {"mode": _management_settings()["default_policy"], "delay_days": 0, "maintenance_window": ""}
     return rec.get("update_policy") or {"mode": "stable" if rec.get("auto_update") else "notify",
                                         "delay_days": 0, "maintenance_window": ""}
 
@@ -1155,8 +1146,7 @@ def compute_update(rec: dict[str, Any]) -> dict[str, Any]:
     installed = rec.get("version") or "latest"
     policy = update_policy(rec)
     versions = repo_versions(rec.get("repository") or "")
-    ignored = set(rec.get("ignored_versions") or [])
-    candidates = [v for v in versions if v["tag"] not in ignored and (policy.get("mode") == "prerelease" or not v.get("prerelease"))]
+    candidates = [v for v in versions if policy.get("mode") == "prerelease" or not v.get("prerelease")]
     latest = max(candidates, key=lambda v: _vkey(v["tag"]), default=None)
     tag = latest["tag"] if latest else None
     available = bool(tag and installed != "latest" and version_gt(tag, installed))
@@ -1168,8 +1158,7 @@ def compute_update(rec: dict[str, Any]) -> dict[str, Any]:
         except (KeyError, TypeError, ValueError, AttributeError):
             available = False
     return {"installed_version": installed, "latest_version": tag,
-            "update_available": available, "published_at": latest.get("published_at") if latest else None,
-            "policy": policy, "ignored_versions": rec.get("ignored_versions", []), "notes": latest.get("notes", "") if latest else ""}
+            "update_available": available, "published_at": latest.get("published_at") if latest else None}
 
 
 def update_due(policy: dict[str, Any], update: dict[str, Any], now: datetime | None = None) -> bool:
@@ -1778,8 +1767,6 @@ def new_job(kind: str, integration_id: str, port: int | None = None) -> Job:
     job = Job(kind, integration_id)
     job.port = port
     with _jobs_lock:
-        if kind != "migration" and _migration_lock.locked():
-            raise HTTPException(409, "Remote migration in progress")
         if any(j.integration_id == integration_id and j.status == "running" for j in JOBS.values()):
             raise HTTPException(409, "An operation is already running for this instance")
         JOBS[job.id] = job
@@ -2372,12 +2359,11 @@ def _run_container(
     entry: dict[str, Any], instance_id: str, ordinal: int, image: str, source: str,
     port: int, extra_env: dict[str, str], entrypoint: str | None, job: Job,
     version: str = "latest", stack: str | None = None, platform: str | None = None,
-    snapshot_previous: bool = True,
 ):
     integration_id = entry["id"]
     cfg = CONFIG_DIR / instance_id
     job.stage(65, "Preparing runtime")
-    previous_record = load_state()["integrations"].get(instance_id, {})
+    _prepare_config_directory(image, cfg, job)
 
     env = base_environment(port, entrypoint, entry)
     env.update({str(k): str(v) for k, v in (extra_env or {}).items()})
@@ -2385,17 +2371,14 @@ def _run_container(
     base_driver = entry_base_driver_id(entry)
     driver_id = instance_driver_id(base_driver, ordinal)
     name = entry.get("name", integration_id)
-    label = previous_record.get("label") or instance_label(name, ordinal)
+    label = instance_label(name, ordinal)
 
     volumes = {str(cfg): {"bind": "/config", "mode": "rw"}}
+    volumes.update(_runtime_volumes(entry, instance_id, image, job))
 
     run_kwargs: dict[str, Any] = {}
     if platform:
         run_kwargs["platform"] = platform
-    if previous_record.get("cpu_limit"):
-        run_kwargs["nano_cpus"] = int(previous_record["cpu_limit"] * 1_000_000_000)
-    if previous_record.get("memory_limit_mb"):
-        run_kwargs["mem_limit"] = int(previous_record["memory_limit_mb"]) * 1024 * 1024
     command = external_runtime_profile(entry).get("command")
     if command:
         run_kwargs["command"] = command
@@ -2404,7 +2387,6 @@ def _run_container(
     was_running = False
     renamed = False
     container = None
-    previous_snapshot = None
     try:
         if existing is not None:
             existing.reload()
@@ -2417,13 +2399,8 @@ def _run_container(
             existing.reload()
             if existing.status in ("running", "restarting", "paused"):
                 raise RuntimeError("Previous container did not stop; refusing replacement")
-            if snapshot_previous and previous_record:
-                job.stage(70, "Saving rollback snapshot")
-                previous_snapshot = _snapshot_create(instance_id, existing, job)
             existing.rename(f"{instance_id}-rollback-{job.id}")
             renamed = True
-        _prepare_config_directory(image, cfg, job)
-        volumes.update(_runtime_volumes(entry, instance_id, image, job))
         job.stage(75, "Waiting for port release")
         _wait_for_port_release(port, job)
         job.stage(80, "Starting container")
@@ -2461,12 +2438,6 @@ def _run_container(
                 except Exception as rollback_exc:
                     job.log(f"ERROR: could not restore previous container name: {rollback_exc}")
                     raise
-            if previous_snapshot is not None:
-                try:
-                    _snapshot_restore_data(instance_id, previous_snapshot)
-                except Exception as rollback_exc:
-                    job.log(f"ERROR: could not restore previous configuration: {rollback_exc}")
-                    raise
             if was_running:
                 try:
                     existing.start()
@@ -2482,7 +2453,6 @@ def _run_container(
 
     prev = load_state()["integrations"].get(instance_id, {})
     record_integration({
-        **{k: prev[k] for k in ("group", "tags", "web_ui_port", "web_ui_https", "cpu_limit", "memory_limit_mb", "ignored_versions", "inherit_update_policy") if k in prev},
         "instance_id": instance_id,
         "id": instance_id,
         "integration_id": integration_id,
@@ -2512,8 +2482,6 @@ def _run_container(
     if prev:
         job.stage(95, "Refreshing Remote registrations")
         refresh_remote_registrations(prev, load_state()["integrations"][instance_id], entry, job)
-    if previous_snapshot is not None:
-        _snapshot_prune(instance_id)
     job.log("Done.")
 
 
@@ -2586,7 +2554,7 @@ def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], jo
     try:
         job.stage(20, "Reconfiguring runtime")
         integration_id = rec.get("integration_id", rec["id"])
-        entry = runtime_entry_for_record(rec)
+        entry = resolve_integration_entry(integration_id) or entry_from_record(rec)
         image = rec.get("image") or image_from_repo(rec.get("repository", ""))
         source = rec.get("source", "ghcr")
         entrypoint = rec.get("entrypoint") or None
@@ -2601,7 +2569,7 @@ def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], jo
 def do_rebuild(rec: dict[str, Any], job: Job, version: str | None = None):
     """Force a fresh pull/build of an existing instance."""
     integration_id = rec.get("integration_id", rec["id"])
-    entry = runtime_entry_for_record(rec)
+    entry = resolve_integration_entry(integration_id) or entry_from_record(rec)
     if not entry.get("repository"):
         job.finish("error", "ERROR: no source repository is stored for this integration")
         return
@@ -3155,7 +3123,6 @@ def api_registry(refresh: bool = False) -> dict[str, Any]:
             "description": it.get("description", ""),
             "repository": it.get("repository", ""),
             "latest_version": it.get("latest_version"),
-            "metadata": {k:it[k] for k in ("icon", "documentation", "architectures", "platforms", "min_firmware", "min_api", "verified", "external_runtime") if k in it},
             "categories": it.get("categories", []),
             "features": it.get("features", []),
             "official": it.get("official", False),
@@ -3296,29 +3263,6 @@ def api_custom_repository_install(body: CustomRepositoryInstallBody) -> dict[str
     return {"job_id": job.id, "instance_id": instance_id, "integration_id": integration_id}
 
 
-@app.post("/api/integrations/{integration_id}/migration-target", dependencies=[Depends(require_token)])
-@serialize_allocation
-def api_isolated_migration_target(integration_id: str, body: InstallBody):
-    original = resolve_integration_entry(integration_id)
-    if not original or not is_installable(original):
-        raise HTTPException(400, "A buildable integration repository is required")
-    if not docker_available():
-        raise HTTPException(503, "Docker is not available")
-    entry = dict(original)
-    base = re.sub(r"[^A-Za-z0-9_.-]", "-", entry_base_driver_id(original))[:80]
-    driver_id = base + "_external_" + uuid.uuid4().hex[:8]
-    profile = dict(external_runtime_profile(original))
-    profile.update({"driver_id": driver_id, "patch_driver_metadata": True,
-                    "force_source_build": True, "isolated_identity": True})
-    profile["environment"] = {**(profile.get("environment") or {}), "UC_DISABLE_MDNS_PUBLISH": "true"}
-    entry.update({"driver_id": driver_id, "external_runtime": profile, "custom_driver_id_explicit": True})
-    iid, ordinal = integration_id + "-migration-" + uuid.uuid4().hex[:8], 1
-    port = resolve_port(body.port, instance_id=iid)
-    job = new_job("migration-target", iid, port)
-    threading.Thread(target=do_install, args=(entry, iid, ordinal, port, body.env, job, body.version or "latest", False), daemon=True).start()
-    return {"job_id": job.id, "instance_id": iid, "driver_id": instance_driver_id(driver_id, ordinal)}
-
-
 @app.post("/api/integrations/{integration_id}/install", dependencies=[Depends(require_token)])
 @serialize_allocation
 def api_install(integration_id: str, body: InstallBody) -> dict[str, str]:
@@ -3404,7 +3348,6 @@ def api_auto_update(instance_id: str, body: AutoUpdateBody) -> dict[str, Any]:
         rec = state["integrations"].get(instance_id)
         if rec is None:
             raise HTTPException(404, "Instance is not installed")
-        rec["inherit_update_policy"] = False
         rec["auto_update"] = bool(body.enabled)
         rec["update_policy"] = {"mode": "stable" if body.enabled else "off", "delay_days": 0, "maintenance_window": ""}
         save_state(state)
@@ -3430,8 +3373,6 @@ def api_job(job_id: str) -> dict[str, Any]:
 
 @serialize_allocation
 def _lifecycle(instance_id: str, action: str) -> dict[str, str]:
-    if _migration_lock.locked():
-        raise HTTPException(409, "Remote migration in progress")
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
     c = _container_for(instance_id)
@@ -3810,8 +3751,6 @@ def _driver_is_ours(
     """
     if not isinstance(d, dict) or d.get("driver_id") != rec.get("driver_id"):
         return False
-    if str(d.get("driver_type") or "").upper() not in ("", "EXTERNAL"):
-        return False
     url = str(d.get("driver_url") or "")
     if url and expected_url:
         return url == expected_url
@@ -3880,7 +3819,7 @@ def api_registrations() -> dict[str, list[dict[str, Any]]]:
         for iid, rec in state.items():
             expected_url = None
             if advertise:
-                entry = runtime_entry_for_record(rec)
+                entry = resolve_integration_entry(rec.get("integration_id", iid)) or entry_from_record(rec)
                 expected_url = build_driver_payload(
                     entry, rec, advertise, int(rec.get("port") or 0)
                 )["driver_url"]
@@ -4003,13 +3942,11 @@ def api_remotes_drivers(rid: str) -> Any:
 
 @app.post("/api/remotes/{rid}/register", dependencies=[Depends(require_token)])
 def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
-    if _migration_lock.locked():
-        raise HTTPException(409, "Remote migration in progress")
     remote = _get_remote_or_404(rid)
     rec = load_state()["integrations"].get(body.integration_id)
     if rec is None:
         raise HTTPException(404, "Instance is not installed")
-    entry = runtime_entry_for_record(rec)
+    entry = resolve_integration_entry(rec.get("integration_id", body.integration_id)) or entry_from_record(rec)
     port = int(rec.get("port"))
     advertise = body.advertise_ip or remote.get("advertise_ip") or detect_host_ip(remote["host"])
     if not advertise:
@@ -4018,25 +3955,63 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
         )
     payload = build_driver_payload(entry, rec, advertise, port)
 
-    # Registration must never delete a driver: deletion destroys configured entities.
+    # A registration may already exist with the same driver ID but an obsolete
+    # endpoint, for example the old Home Assistant root URL instead of /ws. A
+    # plain POST returns 409 and leaves that unusable URL untouched, so replace
+    # stale EXTERNAL registrations before creating the corrected one.
+    existing_driver: dict[str, Any] | None = None
     try:
-        existing_driver = next((d for d in remote_all_drivers(remote, timeout=10.0)
-                                if isinstance(d, dict) and d.get("driver_id") == payload["driver_id"]), None)
-    except Exception as exc:
-        raise HTTPException(502, "Cannot verify existing Remote registrations") from exc
+        existing_driver = next(
+            (
+                d for d in remote_all_drivers(remote, timeout=10.0)
+                if isinstance(d, dict) and d.get("driver_id") == payload["driver_id"]
+            ),
+            None,
+        )
+    except Exception:  # noqa: BLE001
+        existing_driver = None
+
     replaced_stale = False
     if existing_driver is not None:
-        existing_type = str(existing_driver.get("driver_type") or "").upper()
         existing_url = str(existing_driver.get("driver_url") or "")
-        if existing_type != "EXTERNAL":
-            raise HTTPException(409, "Driver ID belongs to an on-Remote or unidentified driver. Install an isolated migration target.")
-        if existing_url != payload["driver_url"]:
-            raise HTTPException(409, "External driver URL differs. Review and repair the registration in the Remote matrix; no entities were deleted.")
-        if existing_driver.get("version") != payload["version"]:
-            refresh_remote_registrations(rec, rec, entry, None, only_remote=rid)
-        return {"ok": True, "driver_id": payload["driver_id"], "driver_url": payload["driver_url"],
-                "confirmed": True, "driver_state": existing_driver.get("driver_state"),
-                "remote_status": 409, "already_registered": True, "replaced_stale": False}
+        existing_type = str(existing_driver.get("driver_type") or "").upper()
+        if existing_url == payload["driver_url"]:
+            if existing_driver.get("version") != payload["version"]:
+                refresh_remote_registrations(rec, rec, entry, None, only_remote=rid)
+            state = existing_driver.get("driver_state") or existing_driver.get("state")
+            with _remote_drivers_lock:
+                _remote_drivers_cache.pop(rid, None)
+            return {
+                "ok": True,
+                "driver_id": payload["driver_id"],
+                "driver_url": payload["driver_url"],
+                "confirmed": True,
+                "driver_state": state,
+                "remote_status": 409,
+                "already_registered": True,
+                "replaced_stale": False,
+            }
+        if not existing_url and existing_type not in ("EXTERNAL", ""):
+            raise HTTPException(
+                409,
+                f"Driver ID {payload['driver_id']} is already used by a {existing_type} driver",
+            )
+        try:
+            delete_response = remote_request(
+                remote, "DELETE", f"/intg/drivers/{payload['driver_id']}", timeout=15.0
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(502, f"Could not replace stale Remote registration: {exc}")
+        if delete_response.status_code not in (200, 202, 204, 404):
+            raise HTTPException(
+                502,
+                f"Could not replace stale Remote registration: "
+                f"Remote returned {delete_response.status_code}: {(delete_response.text or '')[:300]}",
+            )
+        replaced_stale = True
+        with _remote_drivers_lock:
+            _remote_drivers_cache.pop(rid, None)
+        time.sleep(0.5)
 
     post_status: int | None = None
     post_text = ""
@@ -4097,49 +4072,8 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
     }
 
 
-class RegistrationRepairBody(BaseModel):
-    confirmed: bool = False
-    observed_url: str
-
-
-@app.post("/api/remotes/{rid}/repair-registration/{iid}", dependencies=[Depends(require_token)])
-def api_repair_registration(rid: str, iid: str, body: RegistrationRepairBody):
-    if _migration_lock.locked():
-        raise HTTPException(409, "Remote migration in progress")
-    if not body.confirmed:
-        raise HTTPException(400, "Explicit confirmation required")
-    remote = _get_remote_or_404(rid)
-    rec = load_state()["integrations"].get(iid)
-    if not rec:
-        raise HTTPException(404, "Instance not installed")
-    advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
-    if not advertise:
-        raise HTTPException(400, "Advertised address unavailable")
-    payload = build_driver_payload(runtime_entry_for_record(rec), rec, advertise, int(rec["port"]))
-    path = "/intg/drivers/" + urllib.parse.quote(payload["driver_id"], safe="")
-    detail = remote_request(remote, "GET", path, timeout=10)
-    detail.raise_for_status()
-    current = detail.json()
-    if str(current.get("driver_type") or "").upper() != "EXTERNAL":
-        raise HTTPException(409, "Only external registrations can be repaired")
-    if str(current.get("driver_url") or "") != body.observed_url:
-        raise HTTPException(409, "Registration changed; refresh the matrix")
-    response = remote_request(remote, "PATCH", path, json_body={"driver_url":payload["driver_url"]}, timeout=15)
-    response.raise_for_status()
-    verified = remote_request(remote, "GET", path, timeout=10)
-    verified.raise_for_status()
-    if verified.json().get("driver_url") != payload["driver_url"]:
-        raise HTTPException(502, "Remote did not confirm the requested URL")
-    with _remote_drivers_lock:
-        _remote_drivers_cache.pop(rid, None)
-    record_event("register", iid, "Repaired external driver URL without deleting entities")
-    return {"ok":True,"driver_url":payload["driver_url"]}
-
-
 @app.delete("/api/remotes/{rid}/drivers/{driver_id}", dependencies=[Depends(require_token)])
 def api_remotes_unregister(rid: str, driver_id: str) -> dict[str, str]:
-    if _migration_lock.locked():
-        raise HTTPException(409, "Remote migration in progress")
     remote = _get_remote_or_404(rid)
     try:
         r = remote_request(remote, "DELETE", f"/intg/drivers/{driver_id}", timeout=15.0)
@@ -4362,7 +4296,7 @@ def api_registration_preflight(rid: str, instance_id: str) -> dict[str, Any]:
     rec = load_state()["integrations"].get(instance_id)
     if not rec:
         raise HTTPException(404, "Instance is not installed")
-    entry = runtime_entry_for_record(rec)
+    entry = resolve_integration_entry(rec.get("integration_id", instance_id)) or entry_from_record(rec)
     advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
     payload = build_driver_payload(entry, rec, advertise or "0.0.0.0", int(rec.get("port") or 0))
     issues: list[dict[str, Any]] = []
@@ -4383,11 +4317,11 @@ def api_registration_preflight(rid: str, instance_id: str) -> dict[str, Any]:
     same_url = next((d for d in drivers if d.get("driver_url") == payload["driver_url"]), None)
     if same_id:
         same_id_url = str(same_id.get("driver_url") or "")
-        if str(same_id.get("driver_type") or "").upper() != "EXTERNAL" or same_id_url != payload["driver_url"]:
+        if same_id_url and same_id_url != payload["driver_url"]:
             issues.append({
                 "code": "driver_url_stale",
-                "severity": "error",
-                "message": "Driver ID conflicts with an existing registration. Use an isolated target or explicitly repair an external URL; no automatic deletion.",
+                "severity": "warning",
+                "message": "Driver ID is registered with a different URL; it will be replaced",
                 "driver": same_id,
             })
         else:
@@ -4477,7 +4411,6 @@ def api_update_policy(instance_id: str, body: UpdatePolicyBody) -> dict[str, Any
     with _state_lock:
         state = load_state(); rec = state.get("integrations", {}).get(instance_id)
         if not rec: raise HTTPException(404, "Instance is not installed")
-        rec["inherit_update_policy"] = False
         rec["update_policy"] = {"mode": body.mode, "delay_days": max(0, int(body.delay_days)),
                                 "maintenance_window": body.maintenance_window.strip()}
         rec["auto_update"] = body.mode in {"stable", "prerelease", "scheduled"}
@@ -4615,7 +4548,7 @@ def api_prune(options: PruneOptions | None = None) -> dict[str, Any]:
             for img in client.images.list():
                 tags = img.tags or []
                 local = [t for t in tags if t.startswith("uc-local/")]
-                if local and not any(t in in_use or t.startswith("uc-rollback/") for t in tags):
+                if local and not any(t in in_use for t in tags):
                     try:
                         client.images.remove(img.id, force=True)
                         removed.extend(local)
@@ -4738,9 +4671,6 @@ _autoupdate_retry_after: dict[str, float] = {}
 
 def _auto_update_instance(iid: str, target: str) -> None:
     job = None
-    if _migration_lock.locked():
-        _autoupdate_inflight.discard(iid)
-        return
     try:
         with _allocation_lock:
             rec = load_state()["integrations"].get(iid)
@@ -4751,15 +4681,6 @@ def _auto_update_instance(iid: str, target: str) -> None:
                 return
             container = _container_for(iid)
             if container is None or container.status != "running":
-                return
-            if _management_settings()["staged_rollouts"]:
-                siblings = [x for x in load_state()["integrations"].values() if x.get("integration_id") == rec.get("integration_id") and x["id"] != iid]
-                with _jobs_lock:
-                    if any(j.status == "running" and any(x["id"] == j.integration_id for x in siblings) for j in JOBS.values()):
-                        return
-                if any(time.monotonic() < _autoupdate_retry_after.get(x["id"], 0) for x in siblings):
-                    return
-            if not _activity_update_allowed(rec):
                 return
             job = new_job("auto-update", iid, int(rec["port"]))
         record_event("update", iid, f"auto-updating {rec.get('label', iid)} to {target}")
@@ -4895,11 +4816,6 @@ def _alert_monitor() -> None:
                 _alert_state[iid] = cur
             # Check every five minutes; registry TTL also five minutes.
             if tick % 5 == 0:
-                try:
-                    _record_metrics()
-                    _scheduled_backup()
-                except Exception:
-                    pass
                 for iid, rec in state.items():
                     try:
                         upd = compute_update(rec)
@@ -4932,1100 +4848,6 @@ def _alert_monitor() -> None:
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-
-
-# ---- Native-to-external entity migration -----------------------------------
-# Never delete the source driver. Apply only documented Core API configuration
-# patches, preserving a private backup and write-ahead recovery journal.
-import hashlib
-from urllib.parse import quote as _migration_quote
-
-_migration_lock = threading.Lock()
-MIGRATION_DIR = DATA_DIR / "migrations"
-
-
-def _migration_path(value):
-    return _migration_quote(str(value), safe="")
-
-
-def _migration_get(remote, path):
-    response = remote_request(remote, "GET", path, timeout=30)
-    response.raise_for_status()
-    return response.json()
-
-
-def _migration_list(remote, path, paginated=True):
-    if not paginated:
-        data = _migration_get(remote, path)
-        if not isinstance(data, list):
-            raise RuntimeError(f"Expected list from {path}")
-        return data
-    result = []
-    for page in range(1, 101):
-        response = remote_request(remote, "GET", f"{path}{'&' if '?' in path else '?'}limit=100&page={page}", timeout=30)
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, list):
-            raise RuntimeError(f"Expected list from {path}")
-        result.extend(data)
-        total = response.headers.get("Pagination-Count")
-        if total is not None and len(result) >= int(total):
-            return result
-        if not data or (total is None and len(data) < 100):
-            if total is not None and len(result) != int(total):
-                raise RuntimeError(f"Incomplete pagination at {path}")
-            return result
-    raise RuntimeError(f"Pagination safety limit exceeded at {path}")
-
-
-def _migration_entities(remote):
-    return _migration_list(remote, "/entities")
-
-
-def _migration_inventory(remote):
-    drivers = {d["driver_id"]: d for d in _migration_list(remote, "/intg/drivers")}
-    instances = _migration_list(remote, "/intg/instances")
-    entities = _migration_entities(remote)
-    out = []
-    for instance in instances:
-        iid = instance["integration_id"]
-        driver = drivers.get(instance["driver_id"], {})
-        out.append({"integration_id": iid, "driver_id": instance["driver_id"],
-                    "driver_type": driver.get("driver_type", "UNKNOWN"),
-                    "name": instance.get("name", iid),
-                    "entities": [{"entity_id": e["entity_id"], "entity_type": e.get("entity_type"),
-                                  "name": e.get("name"), "features": e.get("features", []),
-                                  "device_class": e.get("device_class")}
-                                 for e in entities if e.get("integration_id") == iid]})
-    return out
-
-
-def _migration_replace(value, mapping):
-    """Replace exact identifiers, never substrings or command IDs."""
-    if isinstance(value, str):
-        return mapping.get(value, value)
-    if isinstance(value, list):
-        return [_migration_replace(x, mapping) for x in value]
-    if isinstance(value, dict):
-        result = {}
-        for key, child in value.items():
-            dest = mapping.get(key, key)
-            if dest in result:
-                raise ValueError(f"Reference key collision: {dest}")
-            result[dest] = _migration_replace(child, mapping)
-        return result
-    return value
-
-
-def _migration_hits(value, ids):
-    """Locate exact references and potential embedded references conservatively."""
-    if isinstance(value, str):
-        return {x for x in ids if x == value or (x in value and
-                re.search(r"(?<![a-zA-Z0-9_.-])" + re.escape(x) + r"(?![a-zA-Z0-9_.-])", value))}
-    if isinstance(value, list):
-        return set().union(*(_migration_hits(x, ids) for x in value)) if value else set()
-    if isinstance(value, dict):
-        return _migration_hits(list(value.keys()) + list(value.values()), ids)
-    return set()
-
-
-def _migration_compatible(old, new):
-    return (old.get("entity_type") == new.get("entity_type") and
-            set(old.get("features") or []).issubset(new.get("features") or []))
-
-
-def _migration_suggest(source, target):
-    def names(e):
-        name = e.get("name") or {}
-        return {str(v).strip().casefold() for v in (name.values() if isinstance(name, dict) else [name])}
-    def suffix(e, instance):
-        eid = e["entity_id"]
-        prefix = instance["integration_id"] + "."
-        return eid[len(prefix):] if eid.startswith(prefix) else eid
-    result = {}
-    for old in source["entities"]:
-        candidates = [e for e in target["entities"] if _migration_compatible(old, e)]
-        exact = [e for e in candidates if suffix(e, target) == suffix(old, source)]
-        matches = exact or [e for e in candidates if names(old) & names(e)]
-        if len(matches) == 1:
-            result[old["entity_id"]] = matches[0]["entity_id"]
-    # No automatic many-to-one mapping.
-    return {k: v for k, v in result.items() if list(result.values()).count(v) == 1}
-
-
-def _migration_option_payload(data, kind):
-    options = data.get("options") or {}
-    fields = ("sequences", "touch_slider", "voice_assistant") if kind == "activity" else ("sequence",)
-    result = {k: options[k] for k in fields if k in options}
-    if "included_entities" in options:
-        result["entity_ids"] = [x["entity_id"] if isinstance(x, dict) else x
-                                for x in options["included_entities"]]
-    elif "entity_ids" in options:
-        result["entity_ids"] = options["entity_ids"]
-    return {"options": result}
-
-
-def _migration_read_payload(remote, operation):
-    value = _migration_get(remote, operation["path"])
-    kind = operation["kind"]
-    if kind in ("activity", "macro"):
-        payload = _migration_option_payload(value, kind)
-        return {"options": {k: payload["options"].get(k) for k in operation["before"]["options"]}}
-    if kind == "buttons":
-        return value
-    if kind == "activity_group":
-        return {"activity_ids": [a["entity_id"] for a in value["activities"]]}
-    return {k: value.get(k) for k in operation["before"]}
-
-
-def _migration_plan(remote, source_id, target_id, mapping=None, scan_only=False):
-    inventory = {x["integration_id"]: x for x in _migration_inventory(remote)}
-    source, target = inventory.get(source_id), inventory.get(target_id)
-    if not source or (not scan_only and (not target or source_id == target_id)):
-        raise ValueError("Select a source and, for migration, a distinct target integration instance")
-    if not scan_only and (source["driver_type"].upper() not in ("LOCAL", "CUSTOM") or target["driver_type"].upper() != "EXTERNAL"):
-        raise ValueError("Source must be on the Remote and target must be an external driver")
-    originals = {e["entity_id"]: e for e in source["entities"]}
-    replacements = {e["entity_id"]: e for e in target["entities"]} if target else {}
-    if not originals:
-        raise ValueError("Source has no configured entities")
-    mapping = {} if scan_only else (_migration_suggest(source, target) if mapping is None else mapping)
-    mapping = {k: v for k, v in mapping.items() if v}
-    if (set(mapping) - set(originals) or set(mapping.values()) - set(replacements)
-            or len(set(mapping.values())) != len(mapping)):
-        raise ValueError("Mapping must be one-to-one between the selected integrations")
-    for old, new in mapping.items():
-        if not _migration_compatible(originals[old], replacements[new]):
-            raise ValueError(f"Incompatible entity type or missing features: {old} -> {new}")
-    ids = set(originals)
-    blockers = [] if scan_only else [f"Unmapped entity: {eid}" for eid in sorted(ids - set(mapping))]
-    operations = []
-    usage = []
-
-    def add(path, label, before, kind="fields", method="PATCH", editable=True):
-        hits = _migration_hits(before, ids)
-        if not hits:
-            return
-        usage.append({"path": path, "label": label, "entities": sorted(hits)})
-        if scan_only:
-            return
-        if not editable:
-            blockers.append(f"Read-only references at {path}")
-            return
-        after = _migration_replace(before, mapping)
-        if _migration_hits(after, ids):
-            blockers.append(f"Unresolved or embedded references at {path}")
-        if before != after:
-            operations.append({"path": path, "label": label, "before": before,
-                               "after": after, "kind": kind, "method": method})
-
-    for profile in _migration_list(remote, "/profiles", False):
-        base = "/profiles/" + _migration_path(profile["profile_id"])
-        for page in _migration_list(remote, base + "/pages", False):
-            add(base + "/pages/" + _migration_path(page["page_id"]), "Profile page",
-                {"items": page.get("items", [])})
-        for group in _migration_list(remote, base + "/groups", False):
-            add(base + "/groups/" + _migration_path(group["group_id"]), "Profile group",
-                {"entities": group.get("entities", [])})
-
-    for plural, kind in (("activities", "activity"), ("macros", "macro"), ("remotes", "remote")):
-        for summary in _migration_list(remote, "/" + plural):
-            eid = summary["entity_id"]
-            if eid in ids:
-                continue
-            path = "/" + plural + "/" + _migration_path(eid)
-            detail = _migration_get(remote, path)
-            opt = detail.get("options") or {}
-            editable = opt.get("editable", True) is not False
-            if kind in ("activity", "macro"):
-                before = _migration_option_payload(detail, kind)
-                add(path, kind.title() + " sequences and options", before, kind, editable=editable)
-                unknown = {k: v for k, v in opt.items() if k not in (
-                    "included_entities", "entity_ids", "sequence", "sequences", "touch_slider",
-                    "voice_assistant", "button_mapping", "user_interface")}
-                if _migration_hits(unknown, ids):
-                    blockers.append(f"Unsupported option reference at {path}")
-            elif _migration_hits({k:v for k,v in opt.items() if k not in ("button_mapping", "user_interface")}, ids):
-                blockers.append(f"Unsupported remote entity option reference at {path}")
-            if kind in ("activity", "remote"):
-                add(path + "/buttons", kind.title() + " physical buttons",
-                    _migration_get(remote, path + "/buttons"), "buttons", "POST", editable)
-                ui = _migration_get(remote, path + "/ui")
-                if not isinstance(ui, dict) or not isinstance(ui.get("pages", []), list):
-                    raise RuntimeError(f"Unexpected UI response at {path}")
-                for page in ui.get("pages", []):
-                    add(path + "/ui/pages/" + _migration_path(page["page_id"]), kind.title() + " UI widgets",
-                        {"items": page.get("items", [])}, editable=editable)
-                if _migration_hits({k:v for k,v in ui.items() if k != "pages"}, ids):
-                    blockers.append(f"Unsupported UI reference at {path}")
-
-    # Other entity-defined options may be private driver configuration. Never
-    # guess how to rewrite them; surface these as blockers instead.
-    for entity in _migration_entities(remote):
-        if entity["entity_id"] in ids or entity.get("entity_type") in ("activity", "macro", "remote"):
-            continue
-        if _migration_hits(entity.get("options", {}), ids):
-            blockers.append(f"Reference in unsupported entity options: {entity['entity_id']}")
-    for path in ("/cfg/voice_control", "/cfg/webview"):
-        response = remote_request(remote, "GET", path, timeout=20)
-        if response.status_code in (404, 405, 501):
-            continue  # older firmware lacks the setting
-        response.raise_for_status()
-        if _migration_hits(response.json(), ids):
-            blockers.append(f"Reference in global configuration: {path}")
-    for group in _migration_list(remote, "/activity_groups"):
-        path = "/activity_groups/" + _migration_path(group["group_id"])
-        add(path, "Activity group membership", {"activity_ids":[a["entity_id"] for a in group.get("activities", [])]}, "activity_group")
-        if _migration_hits({k:v for k,v in group.items() if k != "activities"}, ids):
-            blockers.append(f"Unsupported reference in activity group {group.get('group_id')}")
-
-    # Activity/macro included entity membership must contain both old and new
-    # IDs while dependent button and UI references are being switched.
-    staged, middle, final = [], [], []
-    for op in operations:
-        if op["kind"] not in ("activity", "macro"):
-            middle.append(op)
-            continue
-        before, after = op["before"], op["after"]
-        old_ids = before["options"].get("entity_ids")
-        if old_ids is None:
-            blockers.append(f"Missing included entity membership at {op['path']}")
-            continue
-        union = list(dict.fromkeys(old_ids + after["options"]["entity_ids"]))
-        interim = {"options": {**before["options"], "entity_ids": union}}
-        next_state = {"options": {**after["options"], "entity_ids": union}}
-        if before != interim:
-            staged.append({**op, "after": interim})
-        if interim != next_state:
-            middle.append({**op, "before": interim, "after": next_state})
-        if next_state != after:
-            final.append({**op, "before": next_state})
-    operations = staged + middle + final
-    plan = {"source": source_id, "target": target_id, "mapping": mapping,
-            "usage": usage, "blockers": sorted(set(blockers)), "operations": operations}
-    plan["digest"] = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return plan
-
-
-def _migration_write_private(path, content):
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path.with_suffix(path.suffix + ".tmp"), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(content)
-        stream.flush()
-        os.fsync(stream.fileno())
-    path.with_suffix(path.suffix + ".tmp").replace(path)
-
-
-def _migration_journal(path, data):
-    _migration_write_private(path, json.dumps(data, indent=2).encode())
-
-
-def _migration_backup(remote, destination):
-    response = remote_request(remote, "POST", "/system/backup/export",
-                              {"custom_integrations": True}, timeout=30)
-    if response.status_code in (404, 405, 501):
-        # Do not silently downgrade to a backup excluding custom integrations.
-        raise RuntimeError("Firmware must support full backup export jobs including custom integrations")
-    response.raise_for_status()
-    backup_job = response.json()["job_id"]
-    path = "/system/backup/jobs/" + _migration_path(backup_job)
-    deadline = time.monotonic() + 900
-    while time.monotonic() < deadline:
-        status = _migration_get(remote, path)
-        if status["state"] == "COMPLETED":
-            archive = remote_request(remote, "GET", path + "/archive", timeout=180)
-            archive.raise_for_status()
-            if not archive.content:
-                raise RuntimeError("Remote returned an empty backup")
-            _migration_write_private(destination, archive.content)
-            return
-        if status["state"] != "RUNNING":
-            raise RuntimeError("Remote backup failed")
-        time.sleep(2)
-    raise RuntimeError("Remote backup timed out")
-
-
-def _migration_patch(remote, op, data):
-    response = remote_request(remote, op["method"], op["path"], data, timeout=30)
-    response.raise_for_status()
-
-
-def _migration_run(remote, plan, job):
-    folder = MIGRATION_DIR / job.id
-    journal = folder / "journal.json"
-    data = {"remote_id": remote["id"], "plan": plan, "status": "backing_up", "attempted": []}
-    try:
-        job.stage(5, "Backing up Remote")
-        _migration_journal(journal, data)
-        _migration_backup(remote, folder / "remote-backup.tar.gz")
-        job.stage(20, "Validating configuration")
-        latest = _migration_plan(remote, plan["source"], plan["target"], plan["mapping"])
-        if latest["digest"] != plan["digest"] or latest["blockers"]:
-            raise RuntimeError("Remote configuration changed since preview; generate a new plan")
-        data["status"] = "applying"
-        _migration_journal(journal, data)
-        for i, op in enumerate(plan["operations"]):
-            if _migration_read_payload(remote, op) != op["before"]:
-                raise RuntimeError(f"Configuration changed at {op['path']}")
-            data["attempted"].append(i)
-            _migration_journal(journal, data)
-            job.stage(25 + int(60 * i / max(1, len(plan["operations"]))), op["label"])
-            _migration_patch(remote, op, op["after"])
-            if _migration_read_payload(remote, op) != op["after"]:
-                raise RuntimeError(f"Read-back verification failed at {op['path']}")
-        job.stage(90, "Scanning remaining references")
-        remaining = _migration_plan(remote, plan["source"], plan["target"], plan["mapping"])
-        if remaining["usage"] or remaining["blockers"]:
-            raise RuntimeError("Remaining references detected; migration not complete")
-        data["status"] = "completed"
-        _migration_journal(journal, data)
-        job.finish("success", "Migration verified. Original integration retained; test the Remote before removing it.")
-    except Exception as exc:
-        failed = []
-        for i in reversed(data["attempted"]):
-            op = plan["operations"][i]
-            try:
-                current = _migration_read_payload(remote, op)
-                if current == op["before"]:
-                    continue
-                if current != op["after"]:
-                    raise RuntimeError("Configuration no longer matches journal")
-                _migration_patch(remote, op, op["before"])
-                if _migration_read_payload(remote, op) != op["before"]:
-                    raise RuntimeError("Rollback verification failed")
-            except Exception:
-                failed.append(op["path"])
-        data["status"] = "recovery_required" if failed else "rolled_back"
-        data["rollback_failures"] = failed
-        _migration_journal(journal, data)
-        job.finish("error", f"Migration failed: {exc}. " +
-                   ("Manual recovery required; use saved Remote backup." if failed else "Changes rolled back."))
-    finally:
-        _migration_lock.release()
-
-
-class MigrationBody(BaseModel):
-    source: str
-    target: str
-    mapping: dict[str, str] | None = None
-    digest: str | None = None
-    confirmed: bool = False
-
-
-@app.get("/api/remotes/{rid}/migration/inventory", dependencies=[Depends(require_token)])
-def api_migration_inventory(rid: str):
-    try:
-        return _migration_inventory(_get_remote_or_404(rid))
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(502, f"Could not read Remote inventory: {exc}")
-
-
-@app.get("/api/remotes/{rid}/dependencies/{iid}", dependencies=[Depends(require_token)])
-def api_remote_dependencies(rid: str, iid: str):
-    try:
-        plan = _migration_plan(_get_remote_or_404(rid), iid, None, scan_only=True)
-        return {"usage":plan["usage"],"warnings":plan["blockers"]}
-    except Exception as exc:
-        raise HTTPException(502, f"Dependency scan incomplete: {exc}")
-
-
-class ConfigureEntitiesBody(BaseModel):
-    entity_ids: list[str]
-
-
-@app.get("/api/remotes/{rid}/available-entities/{iid}", dependencies=[Depends(require_token)])
-def api_remote_available_entities(rid: str, iid: str):
-    remote = _get_remote_or_404(rid)
-    try:
-        return _migration_list(remote, "/intg/instances/" + _migration_path(iid) + "/entities?filter=NEW")
-    except Exception as exc:
-        raise HTTPException(502, f"Cannot list available entities: {exc}")
-
-
-@app.post("/api/remotes/{rid}/available-entities/{iid}", dependencies=[Depends(require_token)])
-def api_remote_configure_entities(rid: str, iid: str, body: ConfigureEntitiesBody):
-    if _migration_lock.locked():
-        raise HTTPException(409, "Remote migration in progress")
-    if not body.entity_ids or len(body.entity_ids)>500 or len(set(body.entity_ids)) != len(body.entity_ids):
-        raise HTTPException(400, "Select a nonempty list of distinct entity identifiers")
-    remote = _get_remote_or_404(rid)
-    path = "/intg/instances/" + _migration_path(iid) + "/entities"
-    try:
-        available = {e["entity_id"] for e in _migration_list(remote, path+"?filter=NEW")}
-        if not set(body.entity_ids).issubset(available):
-            raise HTTPException(409, "Available entities changed; reload the selection")
-        result = remote_request(remote, "POST", path, json_body=body.entity_ids, timeout=30)
-        result.raise_for_status()
-        return {"configured":result.json()}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(502, f"Entity configuration failed: {exc}")
-
-
-@app.post("/api/remotes/{rid}/migration/preview", dependencies=[Depends(require_token)])
-def api_migration_preview(rid: str, body: MigrationBody):
-    try:
-        plan = _migration_plan(_get_remote_or_404(rid), body.source, body.target, body.mapping)
-        return {k:v for k,v in plan.items() if k != "operations"} | {"changes": len(plan["operations"])}
-    except HTTPException:
-        raise
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    except Exception as exc:
-        raise HTTPException(502, f"Could not scan Remote: {exc}")
-
-
-@app.post("/api/remotes/{rid}/migration/apply", dependencies=[Depends(require_token)])
-def api_migration_apply(rid: str, body: MigrationBody):
-    if not body.confirmed or not body.digest:
-        raise HTTPException(400, "A reviewed migration preview and explicit confirmation are required")
-    if not _migration_lock.acquire(blocking=False):
-        raise HTTPException(409, "Another migration is running")
-    try:
-        with _jobs_lock:
-            if any(j.status == "running" for j in JOBS.values()):
-                raise HTTPException(409, "Wait for existing operations to finish before migration")
-        remote = _get_remote_or_404(rid)
-        plan = _migration_plan(remote, body.source, body.target, body.mapping)
-        if plan["digest"] != body.digest or plan["blockers"]:
-            raise HTTPException(409, "Migration preview is stale or has unresolved references")
-        job = new_job("migration", "remote-" + rid)
-        threading.Thread(target=_migration_run, args=(remote, plan, job), daemon=True).start()
-        return {"job_id": job.id}
-    except Exception:
-        _migration_lock.release()
-        raise
-
-
-@app.get("/api/migrations", dependencies=[Depends(require_token)])
-def api_migrations():
-    result = []
-    for path in sorted(MIGRATION_DIR.glob("*/journal.json"), reverse=True):
-        try:
-            data = json.loads(path.read_text())
-            result.append({"id": path.parent.name, "remote_id": data["remote_id"],
-                           "source": data["plan"]["source"], "target": data["plan"]["target"],
-                           "status": data["status"], "backup": (path.parent / "remote-backup.tar.gz").exists(),
-                           "rollback_failures": data.get("rollback_failures", [])})
-        except (ValueError, KeyError, OSError):
-            continue
-    return result
-
-
-@app.get("/api/migrations/{mid}/backup", dependencies=[Depends(require_token)])
-def api_migration_backup(mid: str):
-    if not re.fullmatch(r"[a-f0-9]{12}", mid):
-        raise HTTPException(404, "Unknown migration")
-    path = MIGRATION_DIR / mid / "remote-backup.tar.gz"
-    if not path.is_file():
-        raise HTTPException(404, "Backup unavailable")
-    return FileResponse(path, filename=f"remote-migration-{mid}.tar.gz")
-
-
-
-# ---- Extended instance management ----------------------------------------
-MANAGEMENT_FILE = DATA_DIR / "management.json"
-SNAPSHOT_DIR = DATA_DIR / "instance-snapshots"
-_management_lock = threading.RLock()
-_history_lock = threading.Lock()
-METRICS_FILE = DATA_DIR / "metrics.jsonl"
-
-
-def _management_settings():
-    defaults = {"default_policy": "notify", "activity_guard": True, "snapshot_retention": 5,
-                "scheduled_backup_hours": 0, "last_backup": 0, "staged_rollouts": True}
-    try:
-        defaults.update(json.loads(MANAGEMENT_FILE.read_text()))
-    except (OSError, ValueError):
-        pass
-    return defaults
-
-
-def _management_save(settings):
-    _migration_write_private(MANAGEMENT_FILE, json.dumps(settings, indent=2).encode())
-
-
-def _instance_record(iid):
-    rec = load_state()["integrations"].get(iid)
-    if not rec:
-        raise HTTPException(404, "Instance is not installed")
-    return rec
-
-
-def _instance_idle(iid):
-    with _jobs_lock:
-        if any(j.integration_id == iid and j.status == "running" for j in JOBS.values()):
-            raise HTTPException(409, "Instance has an operation in progress")
-
-
-def _snapshot_entries(iid):
-    result = []
-    for path in (SNAPSHOT_DIR / iid).glob("*/metadata.json"):
-        try:
-            meta = json.loads(path.read_text())
-            result.append({"id": path.parent.name, "version": meta["record"].get("version"),
-                           "created": meta["created"], "image": meta["image"], "reason": meta.get("reason", "replacement")})
-        except (OSError, ValueError, KeyError):
-            continue
-    return sorted(result, key=lambda x: x["created"], reverse=True)
-
-
-def _copy_volume(source, destination):
-    shutil.copytree(source, destination, symlinks=True)
-    if os.geteuid() == 0:
-        for root, dirs, files in os.walk(source, followlinks=False):
-            for item in [Path(root), *(Path(root) / name for name in dirs + files)]:
-                dest = destination / item.relative_to(source)
-                st = item.lstat()
-                os.chown(dest, st.st_uid, st.st_gid, follow_symlinks=False)
-
-
-def _snapshot_create(iid, existing, job, reason="replacement"):
-    """Cold copy of managed volumes, plus an immutable tag for the old image."""
-    rec = _instance_record(iid)
-    key = uuid.uuid4().hex[:12]
-    folder = SNAPSHOT_DIR / iid / key
-    folder.mkdir(mode=0o700, parents=True, exist_ok=False)
-    tag = "uc-rollback/" + re.sub(r"[^a-z0-9_.-]", "-", iid.lower()) + ":" + key
-    try:
-        image = existing.image
-        if not image.tag(tag.split(":")[0], key):
-            raise RuntimeError("Could not retain previous image")
-        for root, name in ((CONFIG_DIR, "config"), (RUNTIME_DATA_DIR, "integration-data")):
-            src = root / iid
-            if src.exists():
-                _copy_volume(src, folder / name)
-        meta = {"created": datetime.now(timezone.utc).isoformat(), "record": rec,
-                "image": tag, "image_id": image.id, "reason": reason}
-        _migration_write_private(folder / "metadata.json", json.dumps(meta, indent=2).encode())
-        job.log(f"Saved previous image and configuration snapshot {key}")
-        return folder
-    except Exception:
-        shutil.rmtree(folder, ignore_errors=True)
-        try:
-            get_docker().images.remove(tag, force=False)
-        except Exception:
-            pass
-        raise
-
-
-def _snapshot_restore_data(iid, folder):
-    """Replace only managed volume roots using directory swaps, reverting
-    completed swaps if a later copy fails. No archive extraction."""
-    token = uuid.uuid4().hex
-    swaps = []
-    try:
-        for root, name in ((CONFIG_DIR, "config"), (RUNTIME_DATA_DIR, "integration-data")):
-            dest = root / iid
-            previous = root / (".rollback-" + token + "-" + iid)
-            staged = root / (".restore-" + token + "-" + iid)
-            root.mkdir(parents=True, exist_ok=True)
-            source = folder / name
-            if source.exists():
-                _copy_volume(source, staged)
-            if dest.exists():
-                dest.rename(previous)
-            swaps.append((dest, previous, staged))
-            if staged.exists():
-                staged.rename(dest)
-        for dest, previous, staged in swaps:
-            shutil.rmtree(previous, ignore_errors=True)
-    except Exception:
-        for dest, previous, staged in reversed(swaps):
-            shutil.rmtree(dest, ignore_errors=True)
-            if previous.exists():
-                previous.rename(dest)
-            shutil.rmtree(staged, ignore_errors=True)
-        raise
-
-
-def _snapshot_prune(iid, keep=None):
-    keep = max(1, int(keep or _management_settings()["snapshot_retention"]))
-    for item in _snapshot_entries(iid)[keep:]:
-        try:
-            get_docker().images.remove(item["image"], force=False)
-        except Exception:
-            # A running rollback may still use the image. Keep the snapshot.
-            continue
-        shutil.rmtree(SNAPSHOT_DIR / iid / item["id"], ignore_errors=True)
-
-
-class InstanceMetadataBody(BaseModel):
-    label: str | None = None
-    group: str | None = None
-    tags: list[str] | None = None
-    web_ui_port: int | None = None
-    web_ui_https: bool | None = None
-    cpu_limit: float | None = None
-    memory_limit_mb: int | None = None
-    ignored_versions: list[str] | None = None
-    inherit_update_policy: bool | None = None
-
-
-@app.patch("/api/instances/{iid}/metadata", dependencies=[Depends(require_token)])
-@serialize_allocation
-def api_instance_metadata(iid: str, body: InstanceMetadataBody):
-    _instance_idle(iid)
-    patch = body.model_dump(exclude_none=True) if hasattr(body, "model_dump") else body.dict(exclude_none=True)
-    if "label" in patch and not patch["label"].strip():
-        raise HTTPException(400, "Display name must not be empty")
-    if "web_ui_port" in patch and not 0 <= patch["web_ui_port"] <= 65535:
-        raise HTTPException(400, "Invalid Web UI port")
-    if "cpu_limit" in patch and not 0 <= patch["cpu_limit"] <= 128:
-        raise HTTPException(400, "Invalid CPU limit")
-    if "memory_limit_mb" in patch and not (patch["memory_limit_mb"] == 0 or 16 <= patch["memory_limit_mb"] <= 1048576):
-        raise HTTPException(400, "Invalid memory limit")
-    for key in ("tags", "ignored_versions"):
-        if key in patch:
-            patch[key] = list(dict.fromkeys(x.strip()[:120] for x in patch[key] if x.strip()))[:50]
-    for key in ("label", "group"):
-        if key in patch:
-            patch[key] = patch[key].strip()[:100]
-    with _state_lock:
-        state = load_state()
-        rec = state["integrations"].get(iid)
-        if not rec:
-            raise HTTPException(404, "Unknown instance")
-        rec.update(patch)
-        save_state(state)
-    return {"ok": True}
-
-
-@app.get("/api/instances/{iid}/snapshots", dependencies=[Depends(require_token)])
-def api_instance_snapshots(iid: str):
-    _instance_record(iid)
-    return _snapshot_entries(iid)
-
-
-def _rollback_worker(rec, snapshot, job):
-    iid = rec["id"]
-    existing = None
-    running = False
-    current = None
-    try:
-        with _install_lock:
-            existing = _container_for(iid)
-            if existing is None:
-                raise RuntimeError("Current container is missing")
-            existing.reload()
-            running = existing.status in ("running", "restarting")
-            if running:
-                existing.stop(timeout=15)
-            existing.reload()
-            if existing.status not in ("exited", "created", "dead"):
-                raise RuntimeError("Current container did not stop")
-            current = _snapshot_create(iid, existing, job, "before rollback")
-            job.stage(30, "Restoring previous configuration")
-            meta = json.loads((snapshot / "metadata.json").read_text())
-            old = meta["record"]
-            # Use immutable retained image, not a mutable version tag.
-            if get_docker().images.get(meta["image"]).id != meta["image_id"]:
-                raise RuntimeError("Snapshot image identity changed")
-            _snapshot_restore_data(iid, snapshot)
-            entry = entry_from_record(old)
-            _run_container(entry, iid, old.get("instance", 1), meta["image"], old.get("source", "image"),
-                           int(old["port"]), old.get("env", {}), old.get("entrypoint") or None,
-                           job, old.get("version", "latest"), old.get("stack"), snapshot_previous=False)
-            job.finish("success", "Previous version and configuration restored")
-            # Automatic updating must not immediately undo an explicit rollback.
-            with _state_lock:
-                state = load_state()
-                r = state["integrations"].get(iid)
-                if r:
-                    r["inherit_update_policy"] = False
-                    r["auto_update"] = False
-                    r["update_policy"] = {"mode":"notify","delay_days":0,"maintenance_window":""}
-                    save_state(state)
-    except Exception as exc:
-        try:
-            c = _container_for(iid)
-            if current is not None:
-                if c is not None and c.status in ("running", "restarting"):
-                    c.stop(timeout=15)
-                _snapshot_restore_data(iid, current)
-            if running and c is not None:
-                c.start()
-        except Exception as recovery:
-            job.log(f"Rollback recovery failed: {recovery}. Snapshot retained.")
-        job.finish("error", f"Rollback failed: {exc}")
-
-
-@app.post("/api/instances/{iid}/snapshots/{sid}/rollback", dependencies=[Depends(require_token)])
-@serialize_allocation
-def api_instance_rollback(iid: str, sid: str):
-    rec = _instance_record(iid)
-    if not re.fullmatch(r"[a-f0-9]{12}", sid):
-        raise HTTPException(404, "Unknown snapshot")
-    folder = SNAPSHOT_DIR / iid / sid
-    if not (folder / "metadata.json").is_file():
-        raise HTTPException(404, "Unknown snapshot")
-    meta = json.loads((folder / "metadata.json").read_text())
-    port = resolve_port(int(meta["record"]["port"]), iid)
-    job = new_job("rollback", iid, port)
-    threading.Thread(target=_rollback_worker, args=(rec, folder, job), daemon=True).start()
-    return {"job_id": job.id}
-
-
-class CloneBody(BaseModel):
-    port: int | None = None
-    copy_configuration: bool = False
-
-
-@app.post("/api/instances/{iid}/clone", dependencies=[Depends(require_token)])
-@serialize_allocation
-def api_instance_clone(iid: str, body: CloneBody):
-    rec = _instance_record(iid)
-    _instance_idle(iid)
-    source = _container_for(iid)
-    if source is None:
-        raise HTTPException(409, "Source container is missing")
-    if body.copy_configuration and source.status not in ("exited", "created"):
-        raise HTTPException(409, "Stop the source before copying its configuration; environment-only clones do not require stopping")
-    entry = entry_from_record(rec)
-    dest, ordinal = next_instance_id(rec.get("integration_id", iid))
-    port = resolve_port(body.port, dest)
-    job = new_job("clone", dest, port)
-    try:
-        if body.copy_configuration:
-            for root in (CONFIG_DIR, RUNTIME_DATA_DIR):
-                if (root / iid).exists():
-                    _copy_volume(root / iid, root / dest)
-        # Rebuild metadata-patched integrations instead of reusing the source driver's ID.
-        threading.Thread(target=do_install, args=(entry, dest, ordinal, port, rec.get("env", {}), job, rec.get("version","latest"), True), daemon=True).start()
-    except Exception as exc:
-        job.finish("error", str(exc))
-    return {"job_id": job.id, "instance_id": dest}
-
-
-def _activity_update_allowed(rec):
-    if not _management_settings().get("activity_guard"):
-        return True
-    # Fail closed for registered Remotes that are unreachable or cannot be read.
-    for remote in load_remotes()["remotes"].values():
-        try:
-            inventory = _migration_inventory(remote)
-            instance_ids = {x["integration_id"] for x in inventory if x["driver_id"] == rec.get("driver_id") and x["driver_type"].upper() == "EXTERNAL"}
-            ids = {e["entity_id"] for x in inventory if x["integration_id"] in instance_ids for e in x["entities"]}
-            if not ids:
-                continue
-            for activity in _migration_list(remote, "/activities"):
-                state = str((activity.get("attributes") or {}).get("state", "")).lower()
-                if state in ("off", "idle", "inactive", "stopped"):
-                    continue
-                detail = _migration_get(remote, "/activities/" + _migration_path(activity["entity_id"]))
-                if _migration_hits(detail.get("options", {}), ids):
-                    return False
-                # A summary without UI and button data may omit dependencies.
-                for path in ("/buttons", "/ui"):
-                    if _migration_hits(_migration_get(remote, "/activities/" + _migration_path(activity["entity_id"]) + path), ids):
-                        return False
-        except Exception:
-            return False
-    return True
-
-
-class ManagementSettingsBody(BaseModel):
-    default_policy: str = "notify"
-    activity_guard: bool = True
-    snapshot_retention: int = 5
-    scheduled_backup_hours: int = 0
-    staged_rollouts: bool = True
-
-
-@app.get("/api/management/settings", dependencies=[Depends(require_token)])
-def api_management_settings():
-    return _management_settings()
-
-
-@app.put("/api/management/settings", dependencies=[Depends(require_token)])
-def api_management_settings_put(body: ManagementSettingsBody):
-    if body.default_policy not in ("off","notify","stable","prerelease") or not 1 <= body.snapshot_retention <= 50 or not 0 <= body.scheduled_backup_hours <= 720:
-        raise HTTPException(400, "Invalid management settings")
-    with _management_lock:
-        settings = _management_settings()
-        settings.update(body.model_dump() if hasattr(body, "model_dump") else body.dict())
-        _management_save(settings)
-    return settings
-
-
-def _record_metrics():
-    now = datetime.now(timezone.utc).isoformat()
-    data = {}
-    for iid, rec in load_state()["integrations"].items():
-        c = _container_for(iid)
-        status = c.status if c else "missing"
-        cached = _stats_cache["data"].get(iid, {})
-        data[iid] = {"status": status, "cpu_pct": cached.get("cpu_pct"), "mem_used": cached.get("mem_used"),
-                     "health": cached.get("health"), "restarts": c.attrs.get("RestartCount", 0) if c else None}
-    with _history_lock:
-        with METRICS_FILE.open("a") as stream:
-            stream.write(json.dumps({"ts": now, "instances": data}) + "\n")
-        if METRICS_FILE.stat().st_size > 32_000_000:
-            lines = METRICS_FILE.read_text().splitlines()[-8640:]
-            _migration_write_private(METRICS_FILE, ("\n".join(lines)+"\n").encode())
-
-
-@app.get("/api/management/history", dependencies=[Depends(require_token)])
-def api_management_history(hours: int = 24):
-    hours = min(max(hours, 1), 720)
-    cutoff = time.time() - hours * 3600
-    rows = []
-    with _history_lock:
-        if METRICS_FILE.exists():
-            for line in METRICS_FILE.read_text().splitlines():
-                try:
-                    row = json.loads(line)
-                    if datetime.fromisoformat(row["ts"]).timestamp() >= cutoff:
-                        rows.append(row)
-                except (ValueError, KeyError):
-                    continue
-    return rows
-
-
-@app.get("/api/management/ports", dependencies=[Depends(require_token)])
-def api_management_ports():
-    return [{"instance": iid, "label": rec.get("label", iid), "driver_port": rec.get("port"),
-             "web_ui_port": rec.get("web_ui_port") or None}
-            for iid, rec in load_state()["integrations"].items()]
-
-
-@app.get("/api/management/matrix", dependencies=[Depends(require_token)])
-def api_management_matrix():
-    remotes = load_remotes()["remotes"]
-    state = load_state()["integrations"]
-    columns = []
-    for rid, remote in remotes.items():
-        try:
-            drivers = _migration_list(remote, "/intg/drivers")
-            rows = {}
-            repairs = {}
-            for iid, rec in state.items():
-                entry = runtime_entry_for_record(rec)
-                advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
-                expected = build_driver_payload(entry, rec, advertise, int(rec["port"]))["driver_url"] if advertise else None
-                matches = [d for d in drivers if d.get("driver_id") == rec.get("driver_id")]
-                good = any(_driver_is_ours(d, rec, expected) for d in matches)
-                rows[iid] = "registered" if good else ("conflict" if matches else "unregistered")
-                if not good and expected and len(matches)==1 and str(matches[0].get("driver_type") or "").upper()=="EXTERNAL":
-                    repairs[iid] = {"observed_url":str(matches[0].get("driver_url") or ""),"expected_url":expected}
-            owned = {r.get("driver_id") for r in state.values()}
-            unknown = [{"driver_id": d.get("driver_id"),"name":d.get("name")} for d in drivers
-                       if str(d.get("driver_type")).upper()=="EXTERNAL" and d.get("driver_id") not in owned]
-            columns.append({"id": rid, "name": remote.get("name",rid), "rows":rows,"repairs":repairs,"unmanaged":unknown})
-        except Exception:
-            columns.append({"id":rid,"name":remote.get("name",rid),"rows":{},"error":"Remote unavailable"})
-    return columns
-
-
-def _scheduled_backup():
-    with _management_lock:
-        settings = _management_settings()
-        interval = int(settings.get("scheduled_backup_hours",0))
-        if not interval or time.time()-settings.get("last_backup",0) < interval*3600:
-            return
-        with _jobs_lock:
-            if any(j.status=="running" for j in JOBS.values()):
-                return
-        # Online backup is best-effort, not a transactional database snapshot.
-        folder = DATA_DIR / "scheduled-backups"
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        destination = folder / (datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + ".tar.gz")
-        tmp = destination.with_suffix(".tmp")
-        try:
-            fd = os.open(tmp, os.O_CREAT|os.O_WRONLY|os.O_TRUNC,0o600)
-            with os.fdopen(fd,"wb") as stream, tarfile.open(fileobj=stream,mode="w:gz") as tar:
-                for path, name in ((STATE_FILE,"state.json"),(CONFIG_DIR,"config"),(RUNTIME_DATA_DIR,"integration-data")):
-                    if path.exists():
-                        tar.add(path,arcname=name)
-            tmp.replace(destination)
-            settings["last_backup"]=time.time()
-            _management_save(settings)
-            for path in sorted(folder.glob("*.tar.gz"),reverse=True)[settings["snapshot_retention"]:]:
-                path.unlink()
-        finally:
-            tmp.unlink(missing_ok=True)
-
-
-@app.get("/api/management/backups", dependencies=[Depends(require_token)])
-def api_management_backups():
-    return [{"name":p.name,"size":p.stat().st_size} for p in sorted((DATA_DIR/"scheduled-backups").glob("*.tar.gz"),reverse=True)]
-
-
-@app.get("/api/management/backups/{name}", dependencies=[Depends(require_token)])
-def api_management_backup_download(name: str):
-    if not re.fullmatch(r"\d{8}-\d{6}\.tar\.gz",name):
-        raise HTTPException(404,"Unknown backup")
-    path=DATA_DIR/"scheduled-backups"/name
-    if not path.is_file():
-        raise HTTPException(404,"Unknown backup")
-    return FileResponse(path,filename="uc-installer-"+name)
-
-
-
-
-@app.get("/api/instances/{iid}/release-notes", dependencies=[Depends(require_token)])
-def api_instance_release_notes(iid: str, tag: str):
-    rec = _instance_record(iid)
-    version = next((v for v in repo_versions(rec.get("repository","")) if v["tag"] == tag), None)
-    if version and version.get("notes"):
-        return {"tag":tag, "notes":version["notes"],"published_at":version.get("published_at")}
-    owner, repo = owner_repo(rec.get("repository",""))
-    if not owner or not repo or len(tag)>200:
-        raise HTTPException(404,"Release notes unavailable")
-    try:
-        release = _gh(f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{_migration_path(tag)}")
-        return {"tag":tag,"notes":release.get("body") or "", "published_at":release.get("published_at")}
-    except Exception:
-        raise HTTPException(502,"Release notes unavailable; GitHub may be rate limited")
-
-
-def _owned_listeners(container):
-    """Host networking exposes all host TCP sockets in /proc/net/tcp.
-    Match socket inodes against the actual container process file descriptors."""
-    try:
-        top = container.top(ps_args="-eo pid")
-        pids = {int(row[0]) for row in top["Processes"]}
-        inodes = set()
-        for pid in pids:
-            for fd in (Path("/proc")/str(pid)/"fd").iterdir():
-                try:
-                    value = os.readlink(fd)
-                    match = re.fullmatch(r"socket:\[(\d+)\]",value)
-                    if match:
-                        inodes.add(match[1])
-                except OSError:
-                    continue
-        ports = set()
-        for path in (Path("/proc/net/tcp"),Path("/proc/net/tcp6")):
-            if not path.exists():
-                continue
-            for line in path.read_text().splitlines()[1:]:
-                row = line.split()
-                if len(row)>9 and row[3]=="0A" and row[9] in inodes:
-                    ports.add(int(row[1].split(":")[-1],16))
-        return sorted(ports)
-    except Exception:
-        return None
-
-
-@app.get("/api/instances/{iid}/listeners", dependencies=[Depends(require_token)])
-def api_instance_listeners(iid: str):
-    _instance_record(iid)
-    c = _container_for(iid)
-    return {"ports": _owned_listeners(c) if c and c.status=="running" else None}
-
-
-@app.get("/api/management/remotes/{rid}/entities", dependencies=[Depends(require_token)])
-def api_management_entities(rid: str):
-    remote = _get_remote_or_404(rid)
-    return _migration_inventory(remote)
-
-
-@app.get("/api/management/logs", dependencies=[Depends(require_token)])
-def api_management_logs(query: str = "", tail: int = 100):
-    tail = min(max(tail,1),500)
-    rows = []
-    for iid in load_state()["integrations"]:
-        c = _container_for(iid)
-        if c is None:
-            continue
-        try:
-            for line in c.logs(tail=tail,timestamps=True).decode("utf-8","replace").splitlines():
-                if not query or query.casefold() in line.casefold():
-                    rows.append({"instance":iid,"line":line})
-        except Exception:
-            continue
-    return sorted(rows,key=lambda x:x["line"].split(" ",1)[0],reverse=True)[:5000]
-
-
-@app.get("/api/management/storage", dependencies=[Depends(require_token)])
-def api_management_storage():
-    disk = shutil.disk_usage(DATA_DIR)
-    def size(path):
-        result = 0
-        for root, dirs, files in os.walk(path,followlinks=False):
-            for name in files:
-                try:
-                    result += (Path(root)/name).lstat().st_size
-                except OSError:
-                    pass
-        return result
-    result = {"total":disk.total,"used":disk.used,"free":disk.free,
-              "directories":{name:size(path) for name,path in (
-                  ("Configuration",CONFIG_DIR),("Runtime data",RUNTIME_DATA_DIR),
-                  ("Rollback snapshots",SNAPSHOT_DIR),("Scheduled backups",DATA_DIR/"scheduled-backups"),
-                  ("Migration backups",MIGRATION_DIR),("Source checkouts",APPS_DIR))}}
-    try:
-        info = get_docker().df()
-        result["docker"] = {"images":len(info.get("Images") or []),
-                            "containers":len(info.get("Containers") or []),
-                            "image_bytes":sum(x.get("Size",0) or 0 for x in info.get("Images") or []),
-                            "build_cache_bytes":sum(x.get("Size",0) or 0 for x in info.get("BuildCache") or [])}
-    except Exception:
-        result["docker"] = None
-    return result
-
-
-ENV_PROFILE_FILE = DATA_DIR / "environment-profiles.json"
-
-
-def _env_profiles():
-    try:
-        return json.loads(ENV_PROFILE_FILE.read_text())
-    except (OSError,ValueError):
-        return {}
-
-
-class EnvProfileBody(BaseModel):
-    name: str
-    env: dict[str,str]
-
-
-@app.get("/api/management/environment-profiles",dependencies=[Depends(require_token)])
-def api_environment_profiles():
-    with _management_lock:
-        return [{"name":name,"keys":sorted(env)} for name,env in sorted(_env_profiles().items())]
-
-
-@app.post("/api/management/environment-profiles",dependencies=[Depends(require_token)])
-def api_environment_profile_save(body: EnvProfileBody):
-    name = body.name.strip()
-    if not name or len(name)>100 or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*",k) for k in body.env):
-        raise HTTPException(400,"Invalid environment profile")
-    with _management_lock:
-        profiles = _env_profiles()
-        profiles[name] = body.env
-        _migration_write_private(ENV_PROFILE_FILE,json.dumps(profiles,indent=2).encode())
-    return {"ok":True}
-
-
-@app.delete("/api/management/environment-profiles/{name}",dependencies=[Depends(require_token)])
-def api_environment_profile_delete(name: str):
-    with _management_lock:
-        profiles = _env_profiles()
-        profiles.pop(name,None)
-        _migration_write_private(ENV_PROFILE_FILE,json.dumps(profiles,indent=2).encode())
-    return {"ok":True}
-
-
-@app.post("/api/instances/{iid}/environment-profiles/{name}",dependencies=[Depends(require_token)])
-@serialize_allocation
-def api_environment_profile_apply(iid: str,name: str):
-    rec = _instance_record(iid)
-    profiles = _env_profiles()
-    if name not in profiles:
-        raise HTTPException(404,"Unknown profile")
-    port = resolve_port(int(rec["port"]),iid)
-    job = new_job("apply-environment-profile",iid,port)
-    env = {**rec.get("env",{}),**profiles[name]}
-    threading.Thread(target=do_reconfigure,args=(rec,port,env,job),daemon=True).start()
-    return {"job_id":job.id}
-
 
 
 @app.get("/")
