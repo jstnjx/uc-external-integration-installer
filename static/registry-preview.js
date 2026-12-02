@@ -29,29 +29,7 @@
   window.renderInstalled = function() {
     $('installedListView')?.setAttribute('aria-pressed', String(layout === 'list'));
     $('installedGridView')?.setAttribute('aria-pressed', String(layout === 'grid'));
-    if (layout === 'list') return baseRender();
-    const box = $('installedRows');
-    const visible = filteredInstalled();
-    if (!visible.length) return baseRender();
-    updateOverview();
-    box.className = 'installed-card-grid';
-    box.replaceChildren();
-    for (const it of visible) {
-      const st = STATS[it.id] || {}, upd = UPDATES[it.id] || {};
-      const card = document.createElement('article');
-      card.className = 'card installed-card';
-      const selected = SELECTED_INSTALLED.has(it.id);
-      card.classList.toggle('selected', selected);
-      card.innerHTML = '<div class="installed-card-heading"><div><h3>'+esc(it.label||it.name||it.id)+'</h3><span class="hint">'+esc(it.id)+'</span></div><label class="grid-select"><input type="checkbox" aria-label="Select '+esc(it.label||it.id)+'" '+(selected?'checked':'')+'></label></div>'+
-        '<div class="state-group">'+statusLed(it.status)+'<span>'+esc(it.status||'unknown')+'</span><span class="state-pill '+(upd.update_available?'warn':'good')+'">'+esc(upd.update_available?'Update available':installedVersionLabel(it,upd))+'</span></div>'+
-        '<div class="installed-card-metrics"><span>Port<strong>'+esc(String(it.port))+'</strong></span><span>CPU<strong>'+esc(st.cpu_pct==null?'—':st.cpu_pct+'%')+'</strong></span><span>Memory<strong>'+esc(fmtBytes(st.mem_used))+'</strong></span></div>'+
-        '<div class="installed-card-footer"><span class="hint">'+(REGS[it.id]||[]).length+' registered</span><button class="btn btn-line btn-sm card-lifecycle">'+(it.status==='running'?'Restart':'Start')+'</button><button class="btn btn-primary btn-sm card-details">Details</button></div>';
-      card.querySelector('input').onchange = e => toggleInstalledSelection(it.id,e.target.checked);
-      card.querySelector('.card-lifecycle').onclick = () => lifecycle(it.id,it.status==='running'?'restart':'start');
-      card.querySelector('.card-details').onclick = () => openInstanceDetails(it.id);
-      box.appendChild(card);
-    }
-    updateBulkBar();
+    baseRender(layout);
     if (dialog.open && !INSTALLED.some(x=>x.id===detailId)) dialog.close();
   };
   window.renderInstalled();

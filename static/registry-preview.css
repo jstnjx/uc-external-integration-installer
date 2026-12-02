@@ -1,23 +1,30 @@
 
 .view-switch{display:flex;gap:4px;align-items:center}
-.view-switch button[aria-pressed=true],.operations-toolbar button[aria-pressed=true]{border-color:var(--accent,#8ea9ff);background:var(--surface-2,rgba(130,150,200,.14))}
-.installed-card-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,290px),1fr));gap:14px}
-.installed-card{display:flex;flex-direction:column;gap:16px;min-width:0;padding:18px}
-.installed-card.selected{outline:2px solid var(--accent,#8ea9ff);outline-offset:-2px}
-.installed-card-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
-.installed-card-heading h3{margin:0 0 5px;font-size:16px;overflow-wrap:anywhere}
-.installed-card-heading .hint{overflow-wrap:anywhere}
-.grid-select{flex-shrink:0}
-.installed-card-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-.installed-card-metrics span{display:flex;flex-direction:column;gap:4px;color:var(--muted);font-size:12px}
-.installed-card-metrics strong{color:var(--text);font-size:15px;overflow-wrap:anywhere}
-.installed-card-footer{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:auto}
-.installed-card-footer .hint{margin-right:auto}
-.instance-details-dialog{width:min(780px,calc(100vw - 32px));max-height:calc(100dvh - 48px);overflow:auto;border:1px solid var(--border,#444);border-radius:16px;background:var(--bg,#17191e);color:var(--text,#eee);padding:0}
+.view-switch button[aria-pressed=true],.operations-toolbar button[aria-pressed=true]{border-color:var(--yellow);background:var(--yellow-dim);color:var(--yellow)}
+/* Grid is the exact list row component, with only responsive geometry changed. */
+.rows.installed-card-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,360px),1fr));gap:10px;align-items:stretch}
+.installed-card-grid .integration-row{min-width:0;margin:0}
+.installed-card-grid .integration-row-main{height:100%;min-height:144px;flex-wrap:nowrap;align-items:stretch}
+.installed-card-grid .integration-row-state{width:10px;height:auto;min-height:0;align-self:stretch}
+.installed-card-grid .integration-row-content{display:flex;flex-direction:column;min-width:0}
+.installed-card-grid .integration-row-head{align-items:center;row-gap:7px}
+.installed-card-grid .integration-row-title{min-width:0;overflow-wrap:anywhere}
+.installed-card-grid .integration-title-actions{flex-wrap:nowrap}
+.installed-card-grid .integration-row-meta{margin-top:auto;padding-top:9px}
+.installed-card-grid .integration-row-chevron{border-radius:0 var(--r-lg) var(--r-lg) 0}
+.installed-card-grid .integration-row:has(.register-menu.show){z-index:31}
+.installed-card-grid .register-menu{left:auto;right:0}
+.instance-details-dialog{width:min(780px,calc(100vw - 32px));max-height:calc(100dvh - 48px);overflow:auto;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--soft);color:var(--body);padding:0}
 .instance-details-dialog::backdrop{background:rgba(0,0,0,.65)}
-.instance-details-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:20px;position:sticky;top:0;background:var(--bg,#17191e);z-index:2;border-bottom:1px solid var(--border,#444)}
-.instance-details-head h2{margin:0;font-size:19px}
-.instance-details-dialog .details{padding:20px;display:block}
+.instance-details-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:17px 18px;position:sticky;top:0;background:var(--card);z-index:2;border-bottom:1px solid var(--line)}
+.instance-details-head .integration-row-title{margin:0}
+.instance-details-head .integration-row-sub{margin:4px 0 0;white-space:normal;overflow-wrap:anywhere}
+.instance-details-dialog .details{margin:0;padding:20px;display:block;background:var(--soft)}
+@media(max-width:720px){
+  .installed-card-grid .integration-row-state{width:4px;margin-left:10px}
+  .installed-card-grid .integration-row-main{min-height:118px}
+  .installed-card-grid .integration-row-chevron{min-width:40px}
+}
 .operations-toolbar{display:none;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-bottom:1px solid var(--border,#444)}
 .operation-drawer.open .operations-toolbar{display:flex}
 .operations-toolbar>div{display:flex;gap:4px}
