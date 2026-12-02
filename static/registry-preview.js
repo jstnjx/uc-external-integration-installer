@@ -65,10 +65,10 @@
   toolbar.innerHTML = '<div role="group" aria-label="Filter operations"><button data-filter="all" aria-pressed="true">All</button><button data-filter="active" aria-pressed="false">Active</button><button data-filter="failed" aria-pressed="false">Failed</button></div><button class="btn btn-line btn-sm" id="clearOperationHistory">Clear completed</button>';
   drawer.insertBefore(toolbar,list);
   const expanded = new Set();
-  const dismissed = new Set();
+  const dismissed = new Set(JSON.parse(localStorage.getItem('uc_dismissed_job_ids') || '[]'));
   let seq = 0;
   const save = () => {
-    try { localStorage.setItem(historyKey,JSON.stringify([...OPERATIONS.values()].slice(-100).map(o=>({...o,retry:null,action:null})))); } catch {}
+    try { localStorage.setItem(historyKey,JSON.stringify([...OPERATIONS.values()].slice(-100).map(o=>({...o,retry:null,action:null})))); localStorage.setItem('uc_dismissed_job_ids',JSON.stringify([...dismissed].slice(-300))); } catch {}
   };
   for (const o of OPERATIONS.values()) {
     o.createdAt = o.createdAt || Date.now();
@@ -154,14 +154,14 @@
         const status=j.status==='error'?'failed':j.status;
         if(!old||old.serverUpdated!==j.updated||old.status!==status){
           const o=old||{id:j.id,title:j.kind.replaceAll('-',' ')+' · '+j.integration_id,order:++seq};
-          if(initialized&&old?.status==='running'&&status!=='running')changed=true;
+          if(old?.status==='running'&&status!=='running')changed=true;
           Object.assign(o,{createdAt:j.created*1000,status,progress:j.progress??0,phase:j.phase,lines:j.lines||[],serverUpdated:j.updated});
           OPERATIONS.set(j.id,o);
         }
       }
-      if(initialized)for(const id of previousServerIds){
+      for(const id of new Set([...previousServerIds,...[...OPERATIONS.keys()].filter(x=>/^[a-f0-9]{12}$/.test(x))])){
         const o=OPERATIONS.get(id);
-        if(o?.status==='running'&&!ids.has(id)){o.status='failed';o.phase='Interrupted';o.lines=['Operation no longer exists on the server. Check container status.'];}
+        if(o?.status==='running'&&!ids.has(id)&&Date.now()-o.createdAt>10000){o.status='failed';o.phase='Interrupted';o.lines=['Operation no longer exists on the server. Check container status.'];}
       }
       previousServerIds=ids;initialized=true;save();renderOperations();
       if(changed)refreshInstalledData(true);

@@ -637,7 +637,8 @@ def fetch_registry(force: bool = False) -> dict[str, Any]:
             return _registry_cache
         headers = {"Accept": "application/json", "Cache-Control": "no-cache"}
         key = load_settings().get("registry_api_key")
-        if key and urllib.parse.urlparse(url).hostname == "unfolded.tools":
+        parsed = urllib.parse.urlparse(url)
+        if key and parsed.scheme == "https" and parsed.hostname == "unfolded.tools":
             headers["X-API-Key"] = key
         try:
             resp = httpx.get(url, headers=headers, timeout=20.0, follow_redirects=False)
@@ -697,9 +698,8 @@ def _refresh_registry_commit() -> None:
             owner, repo, branch = ref
             resp = httpx.get(
                 f"https://api.github.com/repos/{owner}/{repo}/commits/{branch}",
-                headers={"User-Agent": "uc-external-integration-installer",
-                         "Accept": "application/vnd.github+json"},
-                timeout=10.0, follow_redirects=True,
+                headers=github_headers(),
+                timeout=10.0, follow_redirects=False,
             )
             resp.raise_for_status()
             _reg_commit["sha"] = resp.json()["sha"][:7]
@@ -1018,6 +1018,9 @@ def image_candidate_for_entry(entry: dict[str, Any], tag: str = "latest") -> str
             if normalized not in {str(a).lower() for a in arches}:
                 return None
         image = str(configured).replace("{version}", tag or "latest")
+        if tag != "latest" and "{version}" not in str(configured) and image.rsplit(":", 1)[-1] != tag:
+            # Never report a selected release while actually pulling a moving/fixed unrelated tag.
+            return None
         return image
     if entry.get("official") or profile.get("patch_driver_metadata"):
         return None
@@ -1034,13 +1037,20 @@ _versions_lock = threading.Lock()
 _VERSIONS_TTL = 300  # 1 hour — GitHub's unauthenticated API is rate-limited
 
 
-def _gh(url: str) -> Any:
+def github_headers() -> dict[str, str]:
     headers = {"User-Agent": "uc-external-integration-installer",
                "Accept": "application/vnd.github+json"}
     token = load_settings().get("github_token")
-    if token and urllib.parse.urlparse(url).hostname == "api.github.com":
+    if token:
         headers["Authorization"] = f"Bearer {token}"
-    resp = httpx.get(url, headers=headers, timeout=12.0, follow_redirects=False)
+    return headers
+
+
+def _gh(url: str) -> Any:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname != "api.github.com":
+        raise ValueError("GitHub API requests must use api.github.com over HTTPS")
+    resp = httpx.get(url, headers=github_headers(), timeout=12.0, follow_redirects=False)
     resp.raise_for_status()
     return resp.json()
 
@@ -1051,7 +1061,7 @@ def _fetch_repo_versions(owner: str, repo: str) -> list[dict[str, Any]]:
         out = [
             {"tag": r["tag_name"], "published_at": r.get("published_at"),
              "prerelease": r.get("prerelease", False)}
-            for r in releases if r.get("tag_name")
+            for r in releases if r.get("tag_name") and not r.get("draft")
         ]
         if out:
             return out
@@ -1059,7 +1069,7 @@ def _fetch_repo_versions(owner: str, repo: str) -> list[dict[str, Any]]:
         pass
     try:
         tags = _gh(f"https://api.github.com/repos/{owner}/{repo}/tags?per_page=30")
-        return [{"tag": t["name"], "published_at": None, "prerelease": False}
+        return [{"tag": t["name"], "published_at": None, "prerelease": bool(re.search(r"(?:alpha|beta|rc|pre|dev)", t["name"], re.I))}
                 for t in tags if t.get("name")]
     except Exception:
         raise
@@ -1077,7 +1087,7 @@ def registry_versions(entry: dict[str, Any]) -> list[dict[str, Any]]:
                 if tag:
                     out.append({"tag": str(tag), "published_at": row.get("published_at"),
                                 "prerelease": pre})
-    return sorted(out, key=lambda x: (x.get("published_at") or "", _vkey(x["tag"])), reverse=True)
+    return sorted(out, key=lambda x: (_vkey(x["tag"]), x.get("published_at") or ""), reverse=True)
 
 
 def repo_versions(repo: str) -> list[dict[str, Any]]:
@@ -1091,8 +1101,13 @@ def repo_versions(repo: str) -> list[dict[str, Any]]:
             eo, en = owner_repo(entry.get("repository") or "")
             if f"{eo}/{en}".lower() == key:
                 rows = registry_versions(entry)
-                if rows or data.get("versions_complete") is True:
+                if (rows or data.get("versions_complete") is True) and not _registry_error:
                     return rows
+                if rows:
+                    # Keep registry results as a fallback if GitHub is rate limited.
+                    with _versions_lock:
+                        if key not in _versions_cache:
+                            _versions_cache[key] = {"ts": 0, "items": rows}
                 break
     except Exception:
         pass
@@ -1164,6 +1179,8 @@ def update_due(policy: dict[str, Any], update: dict[str, Any], now: datetime | N
     if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d", window):
         return False
     start, end = window.split("-")
+    if start == end:
+        return False
     clock = now.strftime("%H:%M")
     return start <= clock < end if start < end else clock >= start or clock < end
 
@@ -1253,17 +1270,24 @@ def _port_free(port: int, exclude: str | None = None) -> bool:
 
 def next_free_port(exclude: str | None = None) -> int:
     port = get_port_start()
-    while not _port_free(port, exclude=exclude):
+    while port <= 65535 and not _port_free(port, exclude=exclude):
         port += 1
+    if port > 65535:
+        raise HTTPException(409, "No available integration port")
     return port
 
 
 def resolve_port(requested: int | None, instance_id: str | None = None) -> int:
     """Validate a requested port or auto-assign a free one."""
     if requested:
+        if not 1 <= int(requested) <= 65535:
+            raise HTTPException(400, "Port must be between 1 and 65535")
         if not _port_free(int(requested), exclude=instance_id):
             raise HTTPException(409, f"Port {requested} is already in use — pick another or leave it blank to auto-assign.")
         return int(requested)
+    current = load_state()["integrations"].get(instance_id or "", {})
+    if current.get("port"):
+        return resolve_port(int(current["port"]), instance_id)
     return next_free_port(exclude=instance_id)
 
 
@@ -1309,6 +1333,8 @@ def reconcile_state() -> None:
     changed = False
     for c in containers:
         instance_id = c.name
+        if re.search(r"-rollback-[a-f0-9]{12}$", instance_id):
+            continue
         if instance_id in state["integrations"]:
             continue
         labels = c.attrs.get("Config", {}).get("Labels", {}) or {}
@@ -2314,12 +2340,6 @@ def _run_container(
     env = base_environment(port, entrypoint, entry)
     env.update({str(k): str(v) for k, v in (extra_env or {}).items()})
 
-    existing = _container_for(instance_id)
-    if existing is not None:
-        job.log("Removing previous container ...")
-        existing.stop(timeout=15) if existing.status == "running" else None
-        existing.remove(force=True)
-
     base_driver = entry_base_driver_id(entry)
     driver_id = instance_driver_id(base_driver, ordinal)
     name = entry.get("name", integration_id)
@@ -2335,29 +2355,68 @@ def _run_container(
     if command:
         run_kwargs["command"] = command
 
-    job.stage(80, "Starting container")
-    job.log(f"Starting container '{instance_id}' on port {port} ...")
-    container = get_docker().containers.run(
-        image,
-        name=instance_id,
-        detach=True,
-        network_mode="host",
-        restart_policy={"Name": "on-failure", "MaximumRetryCount": 5},
-        environment=env,
-        volumes=volumes,
-        labels={
-            LABEL_MANAGED: "managed",
-            LABEL_ID: integration_id,
-            LABEL_INSTANCE: instance_id,
-            LABEL_ORDINAL: str(ordinal),
-            LABEL_NAME: name,
-            LABEL_SOURCE: source,
-            LABEL_PORT: str(port),
-        },
-        **run_kwargs,
-    )
-    job.stage(90, "Verifying startup")
-    _verify_container_started(container, job, port)
+    existing = _container_for(instance_id)
+    was_running = False
+    renamed = False
+    container = None
+    try:
+        if existing is not None:
+            existing.reload()
+            was_running = existing.status in ("running", "restarting")
+            job.log("Stopping previous container before replacement ...")
+            if was_running:
+                existing.stop(timeout=15)
+            existing.rename(f"{instance_id}-rollback-{job.id}")
+            renamed = True
+        if _host_port_bound(port):
+            raise RuntimeError(f"Port {port} is still occupied after stopping the previous container")
+        job.stage(80, "Starting container")
+        job.log(f"Starting container '{instance_id}' on port {port} ...")
+        container = get_docker().containers.run(
+            image,
+            name=instance_id,
+            detach=True,
+            network_mode="host",
+            restart_policy={"Name": "on-failure", "MaximumRetryCount": 5},
+            environment=env,
+            volumes=volumes,
+            labels={
+                LABEL_MANAGED: "managed",
+                LABEL_ID: integration_id,
+                LABEL_INSTANCE: instance_id,
+                LABEL_ORDINAL: str(ordinal),
+                LABEL_NAME: name,
+                LABEL_SOURCE: source,
+                LABEL_PORT: str(port),
+            },
+            **run_kwargs,
+        )
+        job.stage(90, "Verifying startup")
+        _verify_container_started(container, job, port)
+    
+    except Exception:
+        if existing is not None:
+            if renamed:
+                try:
+                    failed = container or _container_for(instance_id)
+                    if failed is not None:
+                        failed.remove(force=True)
+                    existing.rename(instance_id)
+                except Exception as rollback_exc:
+                    job.log(f"ERROR: could not restore previous container name: {rollback_exc}")
+                    raise
+            if was_running:
+                try:
+                    existing.start()
+                    job.log("Previous container restarted after failed replacement")
+                except Exception as rollback_exc:
+                    job.log(f"ERROR: could not restart previous container: {rollback_exc}")
+        raise
+    if existing is not None:
+        try:
+            existing.remove()
+        except Exception as exc:
+            job.log(f"WARNING: failed to remove stopped rollback container: {exc}")
 
     prev = load_state()["integrations"].get(instance_id, {})
     record_integration({
@@ -2460,6 +2519,7 @@ def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
 def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], job: Job):
     """Re-run an existing instance with new port/env, reusing its resolved image."""
     try:
+        job.stage(20, "Reconfiguring runtime")
         integration_id = rec.get("integration_id", rec["id"])
         entry = resolve_integration_entry(integration_id) or entry_from_record(rec)
         image = rec.get("image") or image_from_repo(rec.get("repository", ""))
@@ -2527,6 +2587,7 @@ def _safe_extract(tar: tarfile.TarFile, dest: Path, only: str | None = None) -> 
 def do_install_archive(data: bytes, filename: str, job: Job):
     try:
         with _install_lock:
+            job.stage(10, "Reading archive")
             job.log(f"Reading {filename} ({len(data)//1024} KB) ...")
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
                 dj_member = next((m for m in tar.getmembers() if m.name.rstrip("/").endswith("driver.json")), None)
@@ -2567,6 +2628,7 @@ def do_install_archive(data: bytes, filename: str, job: Job):
 
             (app_dir / "Dockerfile.external").write_text(ARCHIVE_DOCKERFILE)
             tag = f"uc-local/{instance_id}:{re.sub(r'[^a-z0-9_.-]','-',str(ver).lower())}"
+            job.stage(25, "Building archive image")
             job.log(f"Building {tag} ...")
             client = get_docker()
             build_kwargs = {"platform": plat} if plat else {}
@@ -2581,7 +2643,15 @@ def do_install_archive(data: bytes, filename: str, job: Job):
                     raise RuntimeError(chunk["error"])
 
             entry = {"id": instance_id, "name": name, "repository": "", "driver_id": driver_id}
-            port = next_free_port()
+            with _allocation_lock:
+                with _jobs_lock:
+                    if any(j is not job and j.status == "running" and j.integration_id == instance_id for j in JOBS.values()):
+                        raise HTTPException(409, "An operation is already running for this instance")
+                port = resolve_port(None, instance_id)
+                with _jobs_lock:
+                    job.port = port
+                    job.integration_id = instance_id
+            job.stage(60, "Archive image built")
             _run_container(entry, instance_id, 1, tag, "archive", port, {}, None, job,
                            str(ver), "archive", platform=plat)
         job.finish("success")
@@ -2642,12 +2712,9 @@ def latest_commit() -> dict[str, Any]:
     api = f"https://api.github.com/repos/{_owner_repo_from_url(update_repo())}/commits/{update_branch()}"
     resp = httpx.get(
         api,
-        headers={
-            "User-Agent": "uc-external-integration-installer",
-            "Accept": "application/vnd.github+json",
-        },
+        headers=github_headers(),
         timeout=15.0,
-        follow_redirects=True,
+        follow_redirects=False,
     )
     resp.raise_for_status()
     j = resp.json()
@@ -2664,8 +2731,8 @@ def latest_release() -> dict[str, Any] | None:
     owner_repo = _owner_repo_from_url(update_repo())
     resp = httpx.get(
         f"https://api.github.com/repos/{owner_repo}/releases/latest",
-        headers={"User-Agent": "uc-external-integration-installer", "Accept": "application/vnd.github+json"},
-        timeout=15.0, follow_redirects=True,
+        headers=github_headers(),
+        timeout=15.0, follow_redirects=False,
     )
     if resp.status_code == 404:
         return None
@@ -2978,6 +3045,9 @@ def _installed_ids() -> set[str]:
 @app.get("/api/registry", dependencies=[Depends(require_token)])
 def api_registry(refresh: bool = False) -> dict[str, Any]:
     data = fetch_registry(force=refresh)
+    if refresh:
+        with _versions_lock:
+            _versions_cache.clear()
     installed = _installed_ids()
     cats = {c["id"]: c for c in data.get("categories", [])}
     devs = {d["name"]: d for d in data.get("developers", [])}
@@ -3210,9 +3280,14 @@ def api_auto_update(instance_id: str, body: AutoUpdateBody) -> dict[str, Any]:
     rec = state["integrations"].get(instance_id)
     if rec is None:
         raise HTTPException(404, "Instance is not installed")
-    rec["auto_update"] = bool(body.enabled)
-    rec["update_policy"] = {"mode": "stable" if body.enabled else "off", "delay_days": 0, "maintenance_window": ""}
-    save_state(state)
+    with _state_lock:
+        state = load_state()
+        rec = state["integrations"].get(instance_id)
+        if rec is None:
+            raise HTTPException(404, "Instance is not installed")
+        rec["auto_update"] = bool(body.enabled)
+        rec["update_policy"] = {"mode": "stable" if body.enabled else "off", "delay_days": 0, "maintenance_window": ""}
+        save_state(state)
     record_event("lifecycle", instance_id,
                  f"auto-update {'enabled' if body.enabled else 'disabled'}")
     return {"auto_update": rec["auto_update"]}
@@ -3640,13 +3715,22 @@ def refresh_remote_registrations(previous, current, entry, job, only_remote=None
             if not driver:
                 continue
             path = "/intg/drivers/" + urllib.parse.quote(payload["driver_id"], safe="")
-            response = remote_request(remote, "PATCH", path,
-                                      json_body={"driver_url": payload["driver_url"]}, timeout=20.0)
-            response.raise_for_status()
             detail = remote_request(remote, "GET", path, timeout=10.0)
             detail.raise_for_status()
             actual = detail.json().get("version")
-            if str(actual or "").lstrip("v") != str(payload["version"]).lstrip("v"):
+            expected = str(payload["version"]).lstrip("v")
+            if str(actual or "").lstrip("v") != expected or old_url != payload["driver_url"]:
+                response = remote_request(remote, "PATCH", path,
+                                          json_body={"driver_url": payload["driver_url"]}, timeout=20.0)
+                response.raise_for_status()
+                for _ in range(5):
+                    detail = remote_request(remote, "GET", path, timeout=10.0)
+                    detail.raise_for_status()
+                    actual = detail.json().get("version")
+                    if str(actual or "").lstrip("v") == expected:
+                        break
+                    time.sleep(1)
+            if expected != "latest" and str(actual or "").lstrip("v") != expected:
                 raise RuntimeError(f"Remote still reports {actual or 'unknown'}; expected {payload['version']}")
             if job:
                 job.log(f"Remote {remote.get('name', rid)}: version verified")
@@ -3661,11 +3745,11 @@ def refresh_remote_registrations(previous, current, entry, job, only_remote=None
 
 
 @app.get("/api/registrations", dependencies=[Depends(require_token)])
-def api_registrations() -> dict[str, list[dict[str, str]]]:
+def api_registrations() -> dict[str, list[dict[str, Any]]]:
     """Map of installed instance id -> the remotes it's registered on."""
     remotes = load_remotes()["remotes"]
     state = load_state()["integrations"]
-    result: dict[str, list[dict[str, str]]] = {iid: [] for iid in state}
+    result: dict[str, list[dict[str, Any]]] = {iid: [] for iid in state}
     for rid, remote in remotes.items():
         drivers = [d for d in _remote_drivers(remote) if isinstance(d, dict)]
         advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
@@ -3677,7 +3761,11 @@ def api_registrations() -> dict[str, list[dict[str, str]]]:
                     entry, rec, advertise, int(rec.get("port") or 0)
                 )["driver_url"]
             if any(_driver_is_ours(d, rec, expected_url) for d in drivers):
-                result[iid].append({"remote_id": rid, "remote_name": remote.get("name", rid)})
+                driver = next(d for d in drivers if _driver_is_ours(d, rec, expected_url))
+                reported = driver.get("version")
+                result[iid].append({"remote_id": rid, "remote_name": remote.get("name", rid),
+                                    "version": str(reported or ""),
+                                    "version_mismatch": bool(reported and rec.get("version") not in (None, "latest", "") and str(reported).lstrip("v") != str(rec.get("version")).lstrip("v"))})
     return result
 
 
@@ -4513,25 +4601,37 @@ async def api_install_archive(file: UploadFile = File(...)) -> dict[str, str]:
 # ---- notification settings + monitor ---------------------------------------
 
 _alert_state: dict[str, str] = {}
-_notified_updates: set[str] = set()
+_notified_updates: set[tuple[str, str]] = set()
 _autoupdate_inflight: set[str] = set()
+_autoupdate_retry_after: dict[str, float] = {}
 
 
 def _auto_update_instance(iid: str, target: str) -> None:
+    job = None
     try:
-        rec = load_state()["integrations"].get(iid)
-        if rec is None:
-            return
-        record_event("update", iid,
-                     f"auto-updating {rec.get('label', iid)} to {target}")
         with _allocation_lock:
+            rec = load_state()["integrations"].get(iid)
+            if not rec:
+                return
+            upd = compute_update(rec)
+            if not update_due(update_policy(rec), upd) or upd.get("latest_version") != target:
+                return
+            container = _container_for(iid)
+            if container is None or container.status != "running":
+                return
             job = new_job("auto-update", iid, int(rec["port"]))
+        record_event("update", iid, f"auto-updating {rec.get('label', iid)} to {target}")
         do_rebuild(rec, job, version=target)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
+        if job is not None:
+            job.finish("error", f"ERROR: {exc}")
         record_event("error", iid, f"auto-update failed: {exc}")
     finally:
+        if job is not None and job.status == "error":
+            _autoupdate_retry_after[iid] = time.monotonic() + 1800
+        else:
+            _autoupdate_retry_after.pop(iid, None)
         _autoupdate_inflight.discard(iid)
-
 
 class AlertSettingsBody(BaseModel):
     webhook: str = ""
@@ -4658,20 +4758,20 @@ def _alert_monitor() -> None:
                     if upd.get("update_available"):
                         target = upd.get("latest_version")
                         policy = update_policy(rec)
-                        if update_due(policy, upd) and target and iid not in _autoupdate_inflight:
+                        if update_due(policy, upd) and target and iid not in _autoupdate_inflight and time.monotonic() >= _autoupdate_retry_after.get(iid, 0):
                             container = _container_for(iid)
                             if container is None or container.status != "running":
                                 continue
                             _autoupdate_inflight.add(iid)
                             threading.Thread(target=_auto_update_instance,
                                              args=(iid, target), daemon=True).start()
-                        elif policy.get("mode") == "notify" and iid not in _notified_updates:
-                            _notified_updates.add(iid)
+                        elif policy.get("mode") == "notify" and (iid, target) not in _notified_updates:
+                            _notified_updates.add((iid, target))
                             record_event("update", iid,
                                          f"update available for {rec.get('label', iid)}: "
                                          f"{target} (installed {upd.get('installed_version')})")
                     else:
-                        _notified_updates.discard(iid)
+                        _notified_updates.difference_update({x for x in _notified_updates if x[0] == iid})
         except Exception:  # noqa: BLE001
             pass
         tick += 1
