@@ -1060,7 +1060,7 @@ def _fetch_repo_versions(owner: str, repo: str) -> list[dict[str, Any]]:
         releases = _gh(f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=30")
         out = [
             {"tag": r["tag_name"], "published_at": r.get("published_at"),
-             "prerelease": r.get("prerelease", False)}
+             "prerelease": r.get("prerelease", False), "notes": r.get("body") or "", "url": r.get("html_url")}
             for r in releases if r.get("tag_name") and not r.get("draft")
         ]
         if out:
@@ -1086,7 +1086,7 @@ def registry_versions(entry: dict[str, Any]) -> list[dict[str, Any]]:
                 tag = row.get("tag_name") or row.get("tag") or row.get("version")
                 if tag:
                     out.append({"tag": str(tag), "published_at": row.get("published_at"),
-                                "prerelease": pre})
+                                "prerelease": pre, "notes": row.get("body") or row.get("release_notes") or "", "url": row.get("html_url")})
     return sorted(out, key=lambda x: (_vkey(x["tag"]), x.get("published_at") or ""), reverse=True)
 
 
@@ -1161,7 +1161,8 @@ def compute_update(rec: dict[str, Any]) -> dict[str, Any]:
         except (KeyError, TypeError, ValueError, AttributeError):
             available = False
     return {"installed_version": installed, "latest_version": tag,
-            "update_available": available, "published_at": latest.get("published_at") if latest else None}
+            "update_available": available, "published_at": latest.get("published_at") if latest else None,
+            "policy": policy, "ignored_versions": rec.get("ignored_versions", []), "notes": latest.get("notes", "") if latest else ""}
 
 
 def update_due(policy: dict[str, Any], update: dict[str, Any], now: datetime | None = None) -> bool:
@@ -1767,6 +1768,8 @@ def serialize_allocation(fn):
 
 
 def new_job(kind: str, integration_id: str, port: int | None = None) -> Job:
+    if kind != "migration" and _migration_lock.locked():
+        raise HTTPException(409, "Remote migration in progress")
     job = Job(kind, integration_id)
     job.port = port
     with _jobs_lock:
@@ -3397,6 +3400,8 @@ def api_job(job_id: str) -> dict[str, Any]:
 
 @serialize_allocation
 def _lifecycle(instance_id: str, action: str) -> dict[str, str]:
+    if _migration_lock.locked():
+        raise HTTPException(409, "Remote migration in progress")
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
     c = _container_for(instance_id)
@@ -4696,6 +4701,9 @@ _autoupdate_retry_after: dict[str, float] = {}
 
 def _auto_update_instance(iid: str, target: str) -> None:
     job = None
+    if _migration_lock.locked():
+        _autoupdate_inflight.discard(iid)
+        return
     try:
         with _allocation_lock:
             rec = load_state()["integrations"].get(iid)
@@ -5293,6 +5301,9 @@ def api_migration_apply(rid: str, body: MigrationBody):
     if not _migration_lock.acquire(blocking=False):
         raise HTTPException(409, "Another migration is running")
     try:
+        with _jobs_lock:
+            if any(j.status == "running" for j in JOBS.values()):
+                raise HTTPException(409, "Wait for existing operations to finish before migration")
         remote = _get_remote_or_404(rid)
         plan = _migration_plan(remote, body.source, body.target, body.mapping)
         if plan["digest"] != body.digest or plan["blockers"]:
@@ -5378,6 +5389,16 @@ def _snapshot_entries(iid):
     return sorted(result, key=lambda x: x["created"], reverse=True)
 
 
+def _copy_volume(source, destination):
+    shutil.copytree(source, destination, symlinks=True)
+    if os.geteuid() == 0:
+        for root, dirs, files in os.walk(source, followlinks=False):
+            for item in [Path(root), *(Path(root) / name for name in dirs + files)]:
+                dest = destination / item.relative_to(source)
+                st = item.lstat()
+                os.chown(dest, st.st_uid, st.st_gid, follow_symlinks=False)
+
+
 def _snapshot_create(iid, existing, job, reason="replacement"):
     """Cold copy of managed volumes, plus an immutable tag for the old image."""
     rec = _instance_record(iid)
@@ -5392,7 +5413,7 @@ def _snapshot_create(iid, existing, job, reason="replacement"):
         for root, name in ((CONFIG_DIR, "config"), (RUNTIME_DATA_DIR, "integration-data")):
             src = root / iid
             if src.exists():
-                shutil.copytree(src, folder / name, symlinks=True)
+                _copy_volume(src, folder / name)
         meta = {"created": datetime.now(timezone.utc).isoformat(), "record": rec,
                 "image": tag, "image_id": image.id, "reason": reason}
         _migration_write_private(folder / "metadata.json", json.dumps(meta, indent=2).encode())
@@ -5420,7 +5441,7 @@ def _snapshot_restore_data(iid, folder):
             root.mkdir(parents=True, exist_ok=True)
             source = folder / name
             if source.exists():
-                shutil.copytree(source, staged, symlinks=True)
+                _copy_volume(source, staged)
             if dest.exists():
                 dest.rename(previous)
             swaps.append((dest, previous, staged))
@@ -5587,7 +5608,7 @@ def api_instance_clone(iid: str, body: CloneBody):
         if body.copy_configuration:
             for root in (CONFIG_DIR, RUNTIME_DATA_DIR):
                 if (root / iid).exists():
-                    shutil.copytree(root / iid, root / dest, symlinks=True)
+                    _copy_volume(root / iid, root / dest)
         # Rebuild metadata-patched integrations instead of reusing the source driver's ID.
         threading.Thread(target=do_install, args=(entry, dest, ordinal, port, rec.get("env", {}), job, rec.get("version","latest"), True), daemon=True).start()
     except Exception as exc:
@@ -5754,6 +5775,167 @@ def api_management_backup_download(name: str):
     if not path.is_file():
         raise HTTPException(404,"Unknown backup")
     return FileResponse(path,filename="uc-installer-"+name)
+
+
+
+
+@app.get("/api/instances/{iid}/release-notes", dependencies=[Depends(require_token)])
+def api_instance_release_notes(iid: str, tag: str):
+    rec = _instance_record(iid)
+    version = next((v for v in repo_versions(rec.get("repository","")) if v["tag"] == tag), None)
+    if version and version.get("notes"):
+        return {"tag":tag, "notes":version["notes"],"published_at":version.get("published_at")}
+    owner, repo = owner_repo(rec.get("repository",""))
+    if not owner or not repo or len(tag)>200:
+        raise HTTPException(404,"Release notes unavailable")
+    try:
+        release = _gh(f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{_migration_path(tag)}")
+        return {"tag":tag,"notes":release.get("body") or "", "published_at":release.get("published_at")}
+    except Exception:
+        raise HTTPException(502,"Release notes unavailable; GitHub may be rate limited")
+
+
+def _owned_listeners(container):
+    """Host networking exposes all host TCP sockets in /proc/net/tcp.
+    Match socket inodes against the actual container process file descriptors."""
+    try:
+        top = container.top(ps_args="-eo pid")
+        pids = {int(row[0]) for row in top["Processes"]}
+        inodes = set()
+        for pid in pids:
+            for fd in (Path("/proc")/str(pid)/"fd").iterdir():
+                try:
+                    value = os.readlink(fd)
+                    match = re.fullmatch(r"socket:\[(\d+)\]",value)
+                    if match:
+                        inodes.add(match[1])
+                except OSError:
+                    continue
+        ports = set()
+        for path in (Path("/proc/net/tcp"),Path("/proc/net/tcp6")):
+            if not path.exists():
+                continue
+            for line in path.read_text().splitlines()[1:]:
+                row = line.split()
+                if len(row)>9 and row[3]=="0A" and row[9] in inodes:
+                    ports.add(int(row[1].split(":")[-1],16))
+        return sorted(ports)
+    except Exception:
+        return None
+
+
+@app.get("/api/instances/{iid}/listeners", dependencies=[Depends(require_token)])
+def api_instance_listeners(iid: str):
+    _instance_record(iid)
+    c = _container_for(iid)
+    return {"ports": _owned_listeners(c) if c and c.status=="running" else None}
+
+
+@app.get("/api/management/remotes/{rid}/entities", dependencies=[Depends(require_token)])
+def api_management_entities(rid: str):
+    remote = _get_remote_or_404(rid)
+    return _migration_inventory(remote)
+
+
+@app.get("/api/management/logs", dependencies=[Depends(require_token)])
+def api_management_logs(query: str = "", tail: int = 100):
+    tail = min(max(tail,1),500)
+    rows = []
+    for iid in load_state()["integrations"]:
+        c = _container_for(iid)
+        if c is None:
+            continue
+        try:
+            for line in c.logs(tail=tail,timestamps=True).decode("utf-8","replace").splitlines():
+                if not query or query.casefold() in line.casefold():
+                    rows.append({"instance":iid,"line":line})
+        except Exception:
+            continue
+    return sorted(rows,key=lambda x:x["line"].split(" ",1)[0],reverse=True)[:5000]
+
+
+@app.get("/api/management/storage", dependencies=[Depends(require_token)])
+def api_management_storage():
+    disk = shutil.disk_usage(DATA_DIR)
+    def size(path):
+        result = 0
+        for root, dirs, files in os.walk(path,followlinks=False):
+            for name in files:
+                try:
+                    result += (Path(root)/name).lstat().st_size
+                except OSError:
+                    pass
+        return result
+    result = {"total":disk.total,"used":disk.used,"free":disk.free,
+              "directories":{name:size(path) for name,path in (
+                  ("Configuration",CONFIG_DIR),("Runtime data",RUNTIME_DATA_DIR),
+                  ("Rollback snapshots",SNAPSHOT_DIR),("Scheduled backups",DATA_DIR/"scheduled-backups"),
+                  ("Migration backups",MIGRATION_DIR),("Source checkouts",APPS_DIR))}}
+    try:
+        info = get_docker().df()
+        result["docker"] = {"images":len(info.get("Images") or []),
+                            "containers":len(info.get("Containers") or []),
+                            "image_bytes":sum(x.get("Size",0) or 0 for x in info.get("Images") or []),
+                            "build_cache_bytes":sum(x.get("Size",0) or 0 for x in info.get("BuildCache") or [])}
+    except Exception:
+        result["docker"] = None
+    return result
+
+
+ENV_PROFILE_FILE = DATA_DIR / "environment-profiles.json"
+
+
+def _env_profiles():
+    try:
+        return json.loads(ENV_PROFILE_FILE.read_text())
+    except (OSError,ValueError):
+        return {}
+
+
+class EnvProfileBody(BaseModel):
+    name: str
+    env: dict[str,str]
+
+
+@app.get("/api/management/environment-profiles",dependencies=[Depends(require_token)])
+def api_environment_profiles():
+    with _management_lock:
+        return [{"name":name,"keys":sorted(env)} for name,env in sorted(_env_profiles().items())]
+
+
+@app.post("/api/management/environment-profiles",dependencies=[Depends(require_token)])
+def api_environment_profile_save(body: EnvProfileBody):
+    name = body.name.strip()
+    if not name or len(name)>100 or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*",k) for k in body.env):
+        raise HTTPException(400,"Invalid environment profile")
+    with _management_lock:
+        profiles = _env_profiles()
+        profiles[name] = body.env
+        _migration_write_private(ENV_PROFILE_FILE,json.dumps(profiles,indent=2).encode())
+    return {"ok":True}
+
+
+@app.delete("/api/management/environment-profiles/{name}",dependencies=[Depends(require_token)])
+def api_environment_profile_delete(name: str):
+    with _management_lock:
+        profiles = _env_profiles()
+        profiles.pop(name,None)
+        _migration_write_private(ENV_PROFILE_FILE,json.dumps(profiles,indent=2).encode())
+    return {"ok":True}
+
+
+@app.post("/api/instances/{iid}/environment-profiles/{name}",dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_environment_profile_apply(iid: str,name: str):
+    rec = _instance_record(iid)
+    profiles = _env_profiles()
+    if name not in profiles:
+        raise HTTPException(404,"Unknown profile")
+    port = resolve_port(int(rec["port"]),iid)
+    job = new_job("apply-environment-profile",iid,port)
+    env = {**rec.get("env",{}),**profiles[name]}
+    threading.Thread(target=do_reconfigure,args=(rec,port,env,job),daemon=True).start()
+    return {"job_id":job.id}
 
 
 

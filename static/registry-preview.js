@@ -24,7 +24,7 @@
     if (e.target === dialog) { dialog.close(); return; }
     const b = e.target.closest('button');
     // Let actions open their normal workspace or confirmation above the grid.
-    if (b && b.closest('#instanceDetailsBody') && !b.closest('.tiles')) dialog.close();
+    if (b && b.closest('#instanceDetailsBody') && b.hasAttribute('onclick') && !b.closest('.tiles')) dialog.close();
   }, true);
   window.renderInstalled = function() {
     $('installedListView')?.setAttribute('aria-pressed', String(layout === 'list'));
