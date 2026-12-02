@@ -3312,7 +3312,7 @@ def api_isolated_migration_target(integration_id: str, body: InstallBody):
                     "force_source_build": True, "isolated_identity": True})
     profile["environment"] = {**(profile.get("environment") or {}), "UC_DISABLE_MDNS_PUBLISH": "true"}
     entry.update({"driver_id": driver_id, "external_runtime": profile, "custom_driver_id_explicit": True})
-    iid, ordinal = next_instance_id(integration_id)
+    iid, ordinal = integration_id + "-migration-" + uuid.uuid4().hex[:8], 1
     port = resolve_port(body.port, instance_id=iid)
     job = new_job("migration-target", iid, port)
     threading.Thread(target=do_install, args=(entry, iid, ordinal, port, body.env, job, body.version or "latest", False), daemon=True).start()
@@ -5074,21 +5074,23 @@ def _migration_read_payload(remote, operation):
         return {"options": {k: payload["options"].get(k) for k in operation["before"]["options"]}}
     if kind == "buttons":
         return value
+    if kind == "activity_group":
+        return {"activity_ids": [a["entity_id"] for a in value["activities"]]}
     return {k: value.get(k) for k in operation["before"]}
 
 
-def _migration_plan(remote, source_id, target_id, mapping=None):
+def _migration_plan(remote, source_id, target_id, mapping=None, scan_only=False):
     inventory = {x["integration_id"]: x for x in _migration_inventory(remote)}
     source, target = inventory.get(source_id), inventory.get(target_id)
-    if not source or not target or source_id == target_id:
-        raise ValueError("Select distinct source and target integration instances")
-    if source["driver_type"].upper() not in ("LOCAL", "CUSTOM") or target["driver_type"].upper() != "EXTERNAL":
+    if not source or (not scan_only and (not target or source_id == target_id)):
+        raise ValueError("Select a source and, for migration, a distinct target integration instance")
+    if not scan_only and (source["driver_type"].upper() not in ("LOCAL", "CUSTOM") or target["driver_type"].upper() != "EXTERNAL"):
         raise ValueError("Source must be on the Remote and target must be an external driver")
     originals = {e["entity_id"]: e for e in source["entities"]}
-    replacements = {e["entity_id"]: e for e in target["entities"]}
+    replacements = {e["entity_id"]: e for e in target["entities"]} if target else {}
     if not originals:
         raise ValueError("Source has no configured entities")
-    mapping = _migration_suggest(source, target) if mapping is None else mapping
+    mapping = {} if scan_only else (_migration_suggest(source, target) if mapping is None else mapping)
     mapping = {k: v for k, v in mapping.items() if v}
     if (set(mapping) - set(originals) or set(mapping.values()) - set(replacements)
             or len(set(mapping.values())) != len(mapping)):
@@ -5097,7 +5099,7 @@ def _migration_plan(remote, source_id, target_id, mapping=None):
         if not _migration_compatible(originals[old], replacements[new]):
             raise ValueError(f"Incompatible entity type or missing features: {old} -> {new}")
     ids = set(originals)
-    blockers = [f"Unmapped entity: {eid}" for eid in sorted(ids - set(mapping))]
+    blockers = [] if scan_only else [f"Unmapped entity: {eid}" for eid in sorted(ids - set(mapping))]
     operations = []
     usage = []
 
@@ -5106,6 +5108,8 @@ def _migration_plan(remote, source_id, target_id, mapping=None):
         if not hits:
             return
         usage.append({"path": path, "label": label, "entities": sorted(hits)})
+        if scan_only:
+            return
         if not editable:
             blockers.append(f"Read-only references at {path}")
             return
@@ -5171,8 +5175,10 @@ def _migration_plan(remote, source_id, target_id, mapping=None):
         if _migration_hits(response.json(), ids):
             blockers.append(f"Reference in global configuration: {path}")
     for group in _migration_list(remote, "/activity_groups"):
-        if _migration_hits(group, ids):
-            blockers.append(f"Reference in activity group {group.get('group_id')}")
+        path = "/activity_groups/" + _migration_path(group["group_id"])
+        add(path, "Activity group membership", {"activity_ids":[a["entity_id"] for a in group.get("activities", [])]}, "activity_group")
+        if _migration_hits({k:v for k,v in group.items() if k != "activities"}, ids):
+            blockers.append(f"Unsupported reference in activity group {group.get('group_id')}")
 
     # Activity/macro included entity membership must contain both old and new
     # IDs while dependent button and UI references are being switched.
@@ -5316,6 +5322,49 @@ def api_migration_inventory(rid: str):
         raise
     except Exception as exc:
         raise HTTPException(502, f"Could not read Remote inventory: {exc}")
+
+
+@app.get("/api/remotes/{rid}/dependencies/{iid}", dependencies=[Depends(require_token)])
+def api_remote_dependencies(rid: str, iid: str):
+    try:
+        plan = _migration_plan(_get_remote_or_404(rid), iid, None, scan_only=True)
+        return {"usage":plan["usage"],"warnings":plan["blockers"]}
+    except Exception as exc:
+        raise HTTPException(502, f"Dependency scan incomplete: {exc}")
+
+
+class ConfigureEntitiesBody(BaseModel):
+    entity_ids: list[str]
+
+
+@app.get("/api/remotes/{rid}/available-entities/{iid}", dependencies=[Depends(require_token)])
+def api_remote_available_entities(rid: str, iid: str):
+    remote = _get_remote_or_404(rid)
+    try:
+        return _migration_list(remote, "/intg/instances/" + _migration_path(iid) + "/entities?filter=NEW")
+    except Exception as exc:
+        raise HTTPException(502, f"Cannot list available entities: {exc}")
+
+
+@app.post("/api/remotes/{rid}/available-entities/{iid}", dependencies=[Depends(require_token)])
+def api_remote_configure_entities(rid: str, iid: str, body: ConfigureEntitiesBody):
+    if _migration_lock.locked():
+        raise HTTPException(409, "Remote migration in progress")
+    if not body.entity_ids or len(body.entity_ids)>500 or len(set(body.entity_ids)) != len(body.entity_ids):
+        raise HTTPException(400, "Select a nonempty list of distinct entity identifiers")
+    remote = _get_remote_or_404(rid)
+    path = "/intg/instances/" + _migration_path(iid) + "/entities"
+    try:
+        available = {e["entity_id"] for e in _migration_list(remote, path+"?filter=NEW")}
+        if not set(body.entity_ids).issubset(available):
+            raise HTTPException(409, "Available entities changed; reload the selection")
+        result = remote_request(remote, "POST", path, json_body=body.entity_ids, timeout=30)
+        result.raise_for_status()
+        return {"configured":result.json()}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"Entity configuration failed: {exc}")
 
 
 @app.post("/api/remotes/{rid}/migration/preview", dependencies=[Depends(require_token)])
