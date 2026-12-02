@@ -492,24 +492,49 @@ function addEnvRow(k, v) {
                   '<button class="btn btn-line btn-sm" aria-label="Remove variable" title="Remove variable" onclick="this.parentElement.remove()">'+msIcon('close')+'</button>';
   $('envList').appendChild(row);
 }
+let versionOptionsRequest = 0;
 async function loadVersionOptions(integrationId, selected) {
+  const request = ++versionOptionsRequest;
   const sel = $('cfgVersion');
-  sel.innerHTML = '<option>loading…</option>';
+  const wanted = selected || 'latest';
+  sel.innerHTML = '<option value="">Loading…</option>';
+  sel.disabled = true;
+  const option = (tag, label = tag) => {
+    const o = document.createElement('option');
+    o.value = tag;
+    o.textContent = label;
+    return o;
+  };
+  const group = label => {
+    const g = document.createElement('optgroup');
+    g.label = label;
+    return g;
+  };
+  const render = versions => {
+    const release = group('Releases');
+    const prerelease = group('Pre-releases');
+    const seen = new Set(['latest']);
+    release.appendChild(option('latest', 'latest'));
+    for (const v of versions) {
+      if (!v.tag || seen.has(v.tag)) continue;
+      seen.add(v.tag);
+      (v.prerelease ? prerelease : release).appendChild(option(v.tag));
+    }
+    sel.replaceChildren(release);
+    if (prerelease.children.length) sel.appendChild(prerelease);
+    // Keep an installed version selectable even if it is no longer listed.
+    // Its release channel is unknown, so do not misclassify it.
+    if (!seen.has(wanted)) sel.appendChild(option(wanted, wanted + ' (installed)'));
+    sel.value = wanted;
+  };
   try {
-    const data = await api('/api/integrations/' + integrationId + '/versions');
-    const seen = new Set();
-    sel.innerHTML = '';
-    (data.versions || []).forEach(v => {
-      if (seen.has(v.tag)) return; seen.add(v.tag);
-      const label = v.tag + (v.prerelease ? ' (pre-release)' : '');
-      const o = document.createElement('option');
-      o.value = v.tag; o.textContent = label;
-      if (v.tag === (selected || 'latest')) o.selected = true;
-      sel.appendChild(o);
-    });
-    if (selected && !seen.has(selected)) { const o = document.createElement('option'); o.value=selected; o.textContent=selected+' (installed)'; o.selected=true; sel.appendChild(o); }
-    if (!sel.options.length) sel.innerHTML = '<option value="latest">latest</option>';
-  } catch (e) { sel.innerHTML = '<option value="latest">latest</option>'; }
+    const data = await api('/api/integrations/' + encodeURIComponent(integrationId) + '/versions');
+    if (request === versionOptionsRequest) render(data.versions || []);
+  } catch (e) {
+    if (request === versionOptionsRequest) render([]);
+  } finally {
+    if (request === versionOptionsRequest) sel.disabled = false;
+  }
 }
 function _cfgFields(version, port, env) {
   $('cfgVersionField').style.display = version ? 'block' : 'none';
@@ -604,6 +629,7 @@ async function submitRepositoryInstall() {
 }
 
 async function submitConfig() {
+  if ((cfgMode === 'install' || cfgMode === 'version') && $('cfgVersion').disabled) return;
   let path, body = {};
   if (cfgMode === 'install') {
     body = { env: envRows(), version: $('cfgVersion').value || 'latest' };
