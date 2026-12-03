@@ -32,7 +32,7 @@
       if (UPDATES[id]?.latest_version !== tag || !UPDATES[id]?.update_available || window.activeIntegrationJobs?.has(id)) {
         throw new Error('Update availability changed or an operation is already running. Review the current status.');
       }
-      const result = await api('/api/instances/'+encodeURIComponent(id)+'/rebuild',{method:'POST',body:JSON.stringify({version:tag})});
+      const result = await api('/api/instances/'+encodeURIComponent(id)+'/rebuild',{method:'POST',body:JSON.stringify({version:tag,preserve_selection:true})});
       queued.set(id,result.job_id);
       followJob(result.job_id,'Updating '+(it.label||id)+' to '+fmtVer(tag));
     } catch (e) {
