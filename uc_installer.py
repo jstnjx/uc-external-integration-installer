@@ -4227,7 +4227,8 @@ class WebUIBody(BaseModel):
 @app.get("/api/instances/{instance_id}/web-ui", dependencies=[Depends(require_token)])
 def api_instance_web_ui(instance_id: str):
     rec = _installed_record(instance_id)
-    return _integration_setup_response({"settings": rec.get("web_ui") or {}})
+    candidates = _web_ui_candidates(instance_id, rec)
+    return _integration_setup_response({"settings": rec.get("web_ui") or {}, "candidates": candidates})
 
 
 @app.put("/api/instances/{instance_id}/web-ui", dependencies=[Depends(require_token)])
@@ -6705,6 +6706,33 @@ def _collect_registry_snapshot():
     return {**result, "source": source}
 
 
+def _collect_web_ui_snapshot():
+    from concurrent.futures import ThreadPoolExecutor
+
+    def inspect(row):
+        iid, rec = row
+        candidates = []
+        try:
+            container = _container_for(iid)
+            if container is not None and (container.attrs.get("Config", {}).get("Labels") or {}).get(LABEL_MANAGED) == "managed":
+                candidates = discover_web_ui(container, rec.get("port"))["candidates"]
+        except Exception:
+            pass
+        return iid, {"updated_at": rec.get("updated_at"), "candidates": candidates}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(pool.map(inspect, load_state()["integrations"].items()))
+
+
+def _web_ui_candidates(iid, rec):
+    slot = _snapshots.get("web_ui")
+    if slot is None:
+        return []
+    value, _ = slot.read()
+    row = (value or {}).get(iid, {})
+    return row.get("candidates", []) if row.get("updated_at") == rec.get("updated_at") else []
+
+
 def _collect_runtime_snapshot():
     return {r["id"]: {k:r.get(k) for k in ("status", "health", "restart_count", "last_error", "exit_code")}
             | {"updated_at":r.get("updated_at")} for r in _collect_installed()}
@@ -6802,7 +6830,8 @@ def api_installed():
         cached = runtime.get(iid, {})
         if cached.get("updated_at") != rec.get("updated_at"):
             cached = {}
-        result.append({**rec, "status":cached.get("status","unknown"), "health":cached.get("health"),
+        result.append({**rec, "web_ui_candidates": _web_ui_candidates(iid, rec),
+                       "status":cached.get("status","unknown"), "health":cached.get("health"),
                        "restart_count":cached.get("restart_count",0), "exit_code":cached.get("exit_code"),
                        "last_error":cached.get("last_error","")})
     return sorted(result,key=lambda r:r.get("name","").lower())
@@ -6956,6 +6985,7 @@ def _start_snapshot_workers():
     _snapshots.update({
         "runtime":Snapshot(_collect_runtime_snapshot,3,runtime,
                            lambda:_persist_local_snapshot("runtime"),restored=bool(runtime)),
+        "web_ui":Snapshot(_collect_web_ui_snapshot,60,{}),
         "stats":Snapshot(_collect_stats_snapshot,5,stats,
                          lambda:_persist_local_snapshot("stats"),restored=bool(stats)),
         "remotes":Snapshot(_collect_remote_snapshot,15,{}),

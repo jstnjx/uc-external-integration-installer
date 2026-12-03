@@ -157,7 +157,7 @@ def main():
             page.evaluate("openConfigFiles('example')")
             d=dialog()
             d.get_by_role("combobox", name="Configuration file", exact=True).select_option("settings.json")
-            expect(d.get_by_label("File contents")).to_have_value('{"old":true}')
+            expect(d.get_by_label("File contents")).to_have_value('{\n  "old": true\n}')
             d.get_by_label("File contents").fill('{"new":true}')
             d.get_by_role("button", name="Save and apply").click()
             expect(d).to_have_count(0)

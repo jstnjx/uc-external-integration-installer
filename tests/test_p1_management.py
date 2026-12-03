@@ -13,7 +13,7 @@ from websockets.sync.server import serve
 
 from installer_services.batch import Batch
 from installer_services.entities import CoreRead, dependencies, entity_commands
-from installer_services.management import ReleaseNotes, matrix, owned_tcp_ports, registration_etag, validate_web_ui
+from installer_services.management import ReleaseNotes, matrix, owned_tcp_ports, registration_etag, validate_web_ui, discover_web_ui
 
 os.environ["UC_INSTALLER_DISABLE_BACKGROUND"] = "1"
 if "UC_INSTALLER_DATA" not in os.environ:
@@ -312,3 +312,30 @@ class ManagementApiTests(unittest.TestCase):
         for path in ("/api/registration-matrix", "/api/update-batches",
                      "/api/instances/example/web-ui", "/api/instances/example/dependencies"):
             self.assertEqual(self.client.get(path).status_code, 401, path)
+
+class AutomaticWebUITests(unittest.TestCase):
+    def test_primary_integration_port_is_never_probed(self):
+        from unittest.mock import Mock, patch
+        container = Mock(status="running", attrs={"HostConfig": {"NetworkMode": "host"}})
+        with patch("installer_services.management.owned_tcp_ports", return_value={8000, 9999}), \
+                patch("installer_services.management.httpx.Client") as client:
+            client.return_value.__enter__.return_value.head.return_value.status_code = 200
+            result = discover_web_ui(container, 8000)
+            self.assertEqual([x["port"] for x in result["candidates"]], [9999])
+            client.return_value.__enter__.return_value.head.assert_called_once_with("http://127.0.0.1:9999/")
+
+    def test_bridge_only_probes_published_container_owned_ports(self):
+        from unittest.mock import Mock, patch
+        container = Mock(status="running", attrs={
+            "HostConfig": {"NetworkMode": "bridge"},
+            "NetworkSettings": {"Ports": {
+                "8000/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8000"}],
+                "9999/tcp": [{"HostIp": "0.0.0.0", "HostPort": "10099"}],
+                "8888/tcp": [{"HostIp": "0.0.0.0", "HostPort": "10888"}],
+            }},
+        })
+        with patch("installer_services.management.owned_tcp_ports", return_value={8000, 9999}), \
+                patch("installer_services.management.httpx.Client") as client:
+            client.return_value.__enter__.return_value.head.return_value.status_code = 200
+            result = discover_web_ui(container, 8000)
+            self.assertEqual([x["port"] for x in result["candidates"]], [10099])

@@ -147,21 +147,43 @@ def discover_web_ui(container, integration_port):
         ports = owned_tcp_ports(container)
     except Exception:
         return {"candidates": [], "warning": "Container socket ownership could not be determined; enter a port manually"}
+    primary = int(integration_port or 0)
+    attrs = container.attrs or {}
+    network = (attrs.get("HostConfig") or {}).get("NetworkMode", "host")
+    if network == "host":
+        probe_ports = ports - {primary}
+    else:
+        # Only published TCP ports with a verified listener in this container.
+        # Never probe a different host service sharing the container port number.
+        probe_ports = set()
+        for key, bindings in ((attrs.get("NetworkSettings") or {}).get("Ports") or {}).items():
+            internal, protocol = key.split("/", 1)
+            if protocol != "tcp" or int(internal) not in ports or int(internal) == primary:
+                continue
+            for binding in bindings or []:
+                host_port = int(binding.get("HostPort") or 0)
+                if host_port and host_port != primary and binding.get("HostIp") in ("", "0.0.0.0", "127.0.0.1"):
+                    probe_ports.add(host_port)
     candidates = []
-    # Only loopback addresses belonging to verified container sockets. No proxy,
-    # redirect, arbitrary host or credential forwarding; bounded HEAD probes.
+    # Only verified container-owned or published ports; no redirects, proxy,
+    # credentials or response body downloads.
     with httpx.Client(timeout=1.5, follow_redirects=False, trust_env=False, verify=False) as client:
-        for port in sorted(ports, key=lambda p: (p == integration_port, p))[:16]:
+        for port in sorted(probe_ports)[:16]:
             for scheme in ("http", "https"):
                 try:
                     response = client.head(f"{scheme}://127.0.0.1:{port}/")
-                    if response.status_code in (200, 201, 202, 204, 301, 302, 303, 307, 308, 401, 403, 405):
+                    if response.status_code == 405:
+                        with client.stream("GET", f"{scheme}://127.0.0.1:{port}/") as response:
+                            status = response.status_code
+                    else:
+                        status = response.status_code
+                    if 200 <= status < 400 or status in (401, 403, 405):
                         candidates.append({"scheme": scheme, "port": port, "path": "/",
-                                           "status": response.status_code, "requires_auth": response.status_code in (401, 403)})
+                                           "status": status, "requires_auth": status in (401, 403)})
                         break
                 except httpx.HTTPError:
                     continue
-    return {"candidates": candidates, "warning": "Detected HTTP endpoints are candidates, not verified management interfaces." if candidates else "No HTTP interface detected; enter a port or URL manually."}
+    return {"candidates": candidates, "warning": "Detected HTTP endpoints are candidates, not verified management interfaces." if candidates else "No additional HTTP interface detected; enter a port or URL manually."}
 
 
 class ReleaseNotes:

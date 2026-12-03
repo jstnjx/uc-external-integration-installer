@@ -201,3 +201,17 @@ dialog#dialogBack>.dialog{width:100%;margin:0;max-height:calc(100dvh - 24px)}
 .ui-key-value .hint{margin:0;color:var(--muted)}
 .p2-section progress{width:100%;margin-top:12px;accent-color:var(--yellow)}
 @media(max-width:420px){.ui-key-value{grid-template-columns:minmax(0,1fr);gap:2px}.ui-key-value>span:last-child{font-size:12px}.header-actions .nav-action{width:34px}}
+
+/* Independent content sizing: tall siblings must not stretch cards, panels or controls. */
+.grid,.installed-card-grid,.settings-grid,.health-grid,.health-primary-grid,.maintenance-options,.p2-summary,.details-sections,.det-grid,.tiles,.action-list,.p1-entity-layout{align-items:start;grid-auto-rows:auto}
+.section-actions,.row-actions,.p1-actions,.p2-editor-row,.backup-tools,.filter-footer,.instance-quick-actions{align-items:center}
+.section-actions>.btn,.row-actions>.btn,.p1-actions>.btn,.p2-editor-row>.btn,.backup-tools>.btn,.filter-footer>.btn,.instance-quick-actions>.btn{align-self:center;flex:0 1 auto;min-height:32px}
+.action-list{grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),max-content));justify-content:start;align-items:start}
+.action-list .btn{width:auto;min-height:32px}
+.p2-editor-row>.p1-field{align-self:end}
+.dialog-body .p1-field textarea.mono,.dialog-body textarea.p2-editor{font:12px/1.6 var(--mono);tab-size:2;white-space:pre;overflow:auto;overflow-wrap:normal;word-break:normal;min-height:180px;max-height:55vh}
+.config-editor-tools,.web-ui-candidate{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.config-editor-tools{margin:4px 0 12px}
+.web-ui-candidates{display:grid;gap:6px;justify-items:start}
+.web-ui-candidates:empty{display:none}
+.web-ui-candidates p{margin:4px 0}

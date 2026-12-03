@@ -190,6 +190,29 @@
   }
   window.openConfig=id=>containerSettings(id,false);
   window.openAdvancedRuntime=id=>containerSettings(id,true);
+  // Format JSON by changing only whitespace outside literal tokens. Preserve
+  // duplicate keys, numeric precision, escape sequences and ordering.
+  function formatConfig(path, raw){
+    if(!/\.json$/i.test(path))return raw;
+    try{JSON.parse(raw);}catch{return raw;}
+    const tokens=raw.match(/"(?:\\.|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:"]+/g)||[];
+    let result='',depth=0;
+    const indent=()=>'\n'+'  '.repeat(depth);
+    for(let i=0;i<tokens.length;i++){
+      const token=tokens[i], previous=tokens[i-1], next=tokens[i+1];
+      if(token==='{'||token==='['){
+        result+=token;depth++;
+        if(next!==(token==='{'?'}':']'))result+=indent();
+      }else if(token==='}'||token===']'){
+        depth--;
+        if(previous!==(token==='}'?'{':'['))result+=indent();
+        result+=token;
+      }else if(token===',')result+=token+indent();
+      else if(token===':')result+=': ';
+      else result+=token;
+    }
+    return result;
+  }
   // File editor with optimistic concurrency and retained previous versions.
   window.openConfigFiles=async id=>{
     const m=modal('Configuration file editor',name(id)),status=p('Loading configuration files…');m.body.append(status);
@@ -198,23 +221,29 @@
       m.body.append(p('Only regular UTF-8 files up to 1 MiB are editable. JSON, YAML and TOML syntax is checked before transactional replacement. Previous file contents are retained privately.'));
       const picker=select(m.body,'Configuration file',[['','Select a file'],...data.files.filter(f=>f.editable).map(f=>[f.path,f.path+' · '+bytes(f.size)])],'');
       const area=el('textarea');area.rows=16;area.spellcheck=false;area.className='mono p2-editor';field(m.body,'File contents',area);
+      const tools=el('div',null,'config-editor-tools');
+      const original=btn('Show original',()=>{area.value=rawContent;feedback.textContent='Original file content loaded.';});
+      const beautify=btn('Beautify JSON',()=>{area.value=formatConfig(file||'',area.value);feedback.textContent='Formatted JSON; save only if you intend to change the file.';});
+      tools.append(original,beautify);m.body.append(tools);
+      original.disabled=beautify.disabled=true;
       const versionBox=section(m.body,'Previous versions'),feedback=p('');m.body.append(feedback);
-      let file=null,etag=null,sequence=0;
+      let file=null,etag=null,sequence=0,rawContent='',formattedContent='';
       const save=saveAction(m,'Save and apply',async()=>{
         if(!file||!etag)throw Error('Load a file first');
-        const result=await api(path(id,'config-file'),json('PUT',{path:file,content:area.value,etag}));showJob(m,result,'Saving configuration for '+name(id));
+        const content=area.value===formattedContent?rawContent:area.value;
+        const result=await api(path(id,'config-file'),json('PUT',{path:file,content,etag}));showJob(m,result,'Saving configuration for '+name(id));
       });save.disabled=true;area.disabled=true;
       async function loadFile(){
-        const g=++sequence;file=null;etag=null;save.disabled=true;area.disabled=true;area.value='';versionBox.replaceChildren(el('h3','Previous versions'));
+        const g=++sequence;file=null;etag=null;save.disabled=true;area.disabled=true;original.disabled=beautify.disabled=true;rawContent=formattedContent='';area.value='';versionBox.replaceChildren(el('h3','Previous versions'));
         if(!picker.value)return;feedback.textContent='Loading file…';
         try{
           const data=await api(path(id,'config-file')+'?path='+enc(picker.value));
-          if(g!==sequence)return;file=data.path;etag=data.etag;area.value=data.content;area.disabled=false;save.disabled=false;feedback.textContent='Ready. Saving may restart a running integration.';
+          if(g!==sequence)return;file=data.path;etag=data.etag;rawContent=data.content;formattedContent=formatConfig(file,rawContent);area.value=formattedContent;area.disabled=false;save.disabled=false;original.disabled=false;beautify.disabled=!/\.json$/i.test(file);feedback.textContent='Ready. Saving may restart a running integration.';
           const history=await api(path(id,'config-file-history')+'?path='+enc(file));
           if(g!==sequence)return;
           if(!history.versions.length)versionBox.append(p('No previous versions.'));
           for(const version of history.versions){const b=btn(date(version.created_at),async()=>{
-            try{const old=await api(path(id,'config-file-history/'+enc(version.id)));if(g!==sequence||old.path!==file)return;area.value=old.content;feedback.textContent='Previous content loaded into editor. Save to apply it.';}catch(error){feedback.textContent=error.message;}
+            try{const old=await api(path(id,'config-file-history/'+enc(version.id)));if(g!==sequence||old.path!==file)return;rawContent=old.content;formattedContent=formatConfig(file,rawContent);area.value=formattedContent;feedback.textContent='Previous content loaded into editor. Save to apply it.';}catch(error){feedback.textContent=error.message;}
           });versionBox.append(b);}
         }catch(error){feedback.textContent=error.message;}
       }

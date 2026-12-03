@@ -319,7 +319,13 @@
     foot.prepend(externalLink(url,'Open in new tab'));
   }
   window.openWebUI=id=>{
-    try{const settings=INSTALLED.find(i=>i.id===id)?.web_ui;showWebUI(id,settings);}
+    try{
+      const instance=INSTALLED.find(i=>i.id===id), settings=instance?.web_ui;
+      if(webUrl(settings)){showWebUI(id,settings);return;}
+      const candidates=instance?.web_ui_candidates||[];
+      if(candidates.length===1){showWebUI(id,candidates[0]);return;}
+      openWebUISettings(id);
+    }
     catch(error){toast(error.message,'bad');openWebUISettings(id);}
   };
   window.openWebUISettings=async(id)=>{
@@ -333,19 +339,27 @@
       const port=textField(body,'HTTP port',settings.port??'','Uses the hostname of the installer page when no explicit URL is set.');port.type='number';port.min=1;port.max=65535;
       const path=textField(body,'Path',settings.path||'/');
       const embed=choice(body,'Open inside an isolated sandboxed frame (optional)',!!settings.embed);
-      const found=el('div');body.append(found);
+      const found=el('div',null,'web-ui-candidates');body.append(found);
+      function renderCandidates(candidates, message){
+        found.replaceChildren(paragraph(message||'Automatically detected HTTP interfaces:'));
+        for(const candidate of candidates||[]){
+          const row=el('div',null,'web-ui-candidate');
+          row.append(btn(candidate.scheme.toUpperCase()+' :'+candidate.port+(candidate.requires_auth?' · Authentication required':''),()=>{url.value='';scheme.value=candidate.scheme;port.value=candidate.port;path.value=candidate.path||'/';}),
+                     btn('Open',()=>showWebUI(id,candidate)));
+          found.append(row);
+        }
+      }
       const discover=btn('Detect HTTP interfaces',async()=>{
         discover.disabled=true;found.replaceChildren(paragraph('Checking sockets owned by this integration…'));
         try{
           const data=await api('/api/instances/'+enc(id)+'/web-ui/discover',{timeout:65000});
-          if(!d.open)return;found.replaceChildren(paragraph(data.warning||'Detected candidates:'));
-          for(const candidate of data.candidates||[]){
-            const button=btn(candidate.scheme.toUpperCase()+' :'+candidate.port+(candidate.requires_auth?' · Authentication required':''),()=>{url.value='';scheme.value=candidate.scheme;port.value=candidate.port;path.value=candidate.path||'/';});
-            found.append(button);
-          }
+          if(!d.open)return;renderCandidates(data.candidates,data.warning);
         }catch(error){found.replaceChildren(paragraph(error.message,'p1-warning'));}
         finally{discover.disabled=false;}
       });body.append(discover);
+      const candidates=data.candidates||[];
+      if(candidates.length)renderCandidates(candidates);
+      else if(!settings.url&&!settings.port)discover.click();
       const feedback=paragraph('');body.append(feedback);
       const save=btn('Save',async()=>{
         save.disabled=true;close.disabled=true;
