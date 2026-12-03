@@ -119,7 +119,6 @@ All items below are proposals, not claims of completed implementation. Existing 
 | P2 | Historical monitoring and automatic recovery | Implemented |
 | P2 | Scheduled backups and disaster recovery | Implemented |
 | P2 | Advanced container configuration | Implemented |
-| P3 | Deployment templates | Planned |
 
 ### P0 verification
 
