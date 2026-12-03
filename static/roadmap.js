@@ -48,6 +48,16 @@
     if(item&&['running','restarting','paused'].includes(item.status))m.body.append(p('Source currently running. Stop it before copying configuration.'));
     perform(m,'Duplicate',async()=>{const r=await api(endpoint(id,'duplicate'),json('POST',{port:port.value?Number(port.value):null,copy_config:config.checked,copy_environment:env.checked,copy_version:version.checked,copy_policy:policy.checked}));done(m,r,'Duplicating '+name(id));});
   };
+  function keyValueRows(root,initial,columns,defaults){
+    const list=el('div',null,'p2-list-editor');root.append(list);
+    function add(row){
+      const item=el('div',null,'p2-editor-row'),fields={};
+      for(const col of columns)fields[col.key]=col.check?check(item,col.label,!!row[col.key]):input(item,col.label,row[col.key]||'');
+      item.append(btn('Remove',()=>item.remove(),'line'));item.fields=fields;list.append(item);
+    }
+    initial.forEach(add);root.append(btn('Add',()=>add({...defaults})));
+    return ()=>[...list.children].map(row=>Object.fromEntries(columns.map(col=>[col.key,col.check?row.fields[col.key].checked:row.fields[col.key].value])));
+  }
   window.openBuildProfile=async(id,integrationId=null)=>{
     const iid=integrationId||inst(id)?.integration_id||id,m=modal('Custom build profile',name(id)+' · '+iid);
     let data;try{data=await load(m,'/api/integrations/'+enc(iid)+'/build-profile');}catch{return;}
@@ -56,12 +66,14 @@
     m.body.append(p('Shared by future installations and rebuilds of this integration. Existing containers are unchanged until rebuilt. Do not enter credentials in build arguments.'));
     const source=input(m.body,'Source subdirectory',s.source_subdir||'','text','Relative to repository root');
     const dockerfile=input(m.body,'Dockerfile override',s.dockerfile||'','text','Relative to source subdirectory');
-    const args=textarea(m.body,'Build arguments (JSON object)',JSON.stringify(s.build_args||{},null,2));
-    const command=textarea(m.body,'Runtime command (JSON argument array)',JSON.stringify(s.command||[],null,2));
+    const argsSection=InstallerUI.disclose('Build arguments',m.body,Object.keys(s.build_args||{}).length>0);
+    const args=keyValueRows(argsSection,Object.entries(s.build_args||{}).map(([name,value])=>({name,value})),[{key:'name',label:'Argument'},{key:'value',label:'Value'}],{name:'',value:''});
+    const command=textarea(m.body,'Runtime command arguments (one per line)',(s.command||[]).join('\n'),'Leave empty for the repository default. Each line is a separate argument.');
     const platform=select(m.body,'Platform',[['','Host default'],'linux/amd64','linux/arm64','linux/arm/v7'],s.platform||'');
-    const mounts=textarea(m.body,'Managed volume mappings (JSON array)',JSON.stringify(s.mounts||[],null,2),'Example: [{"name":"data","target":"/data","read_only":false}]');
+    const mountsSection=InstallerUI.disclose('Persistent volumes',m.body,!!s.mounts?.length);
+    const mounts=keyValueRows(mountsSection,s.mounts||[],[{key:'name',label:'Storage name'},{key:'target',label:'Container path'},{key:'read_only',label:'Read-only',check:true}],{name:'data',target:'/data',read_only:false});
     const force=check(m.body,'Force source build instead of prebuilt image',!!s.force_source);
-    perform(m,'Save build profile',async()=>{await api('/api/integrations/'+enc(iid)+'/build-profile',json('PUT',{settings:{source_subdir:source.value.trim(),dockerfile:dockerfile.value.trim(),build_args:JSON.parse(args.value),command:JSON.parse(command.value),platform:platform.value,mounts:JSON.parse(mounts.value),force_source:force.checked}}));m.d.close();toast('Build profile saved','ok');});
+    perform(m,'Save build profile',async()=>{await api('/api/integrations/'+enc(iid)+'/build-profile',json('PUT',{settings:{source_subdir:source.value.trim(),dockerfile:dockerfile.value.trim(),build_args:Object.fromEntries(args().filter(row=>row.name).map(row=>[row.name,row.value])),command:command.value.split('\n').filter(Boolean),platform:platform.value,mounts:mounts(),force_source:force.checked}}));m.d.close();toast('Build profile saved','ok');});
   };
   window.openDeploymentHistory=async id=>{
     const m=modal('Deployment history and rollback',name(id));let data;
@@ -95,7 +107,7 @@
     function sync(){ref.disabled=!['branch','commit'].includes(channel.value);ref.closest('label').hidden=ref.disabled;image.disabled=channel.value!=='image';image.closest('label').hidden=image.disabled;schedule.hidden=mode.value!=='scheduled';}
     channel.onchange=mode.onchange=sync;sync();
     m.body.append(p('Branches and image tags track immutable commit or image digests. Manual version changes remain available from the instance.'));
-    perform(m,'Save controls',async()=>{const chosen={mode:mode.value,delay_days:mode.value==='scheduled'?Number(delay.value):0,maintenance_window:mode.value==='scheduled'?maintenance.value.trim():''};if(chosen.mode==='scheduled'&&!/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(chosen.maintenance_window))throw Error('Enter a maintenance window in HH:MM-HH:MM format');await api(endpoint(id,'update-controls'),json('PUT',{settings:{channel:channel.value,ref:ref.disabled?'':ref.value.trim(),image:image.disabled?'':image.value.trim(),skip:skip.value.split('\n').map(x=>x.trim()).filter(Boolean),postpone_until:until.value?new Date(until.value).toISOString():'',suspended:suspended.checked}}));if(chosen.mode!==policy.mode||chosen.delay_days!==(policy.delay_days||0)||chosen.maintenance_window!==(policy.maintenance_window||'')){try{await api(endpoint(id,'update-policy'),json('PUT',chosen));}catch(error){throw Error('Channel/exclusions saved, but automatic update policy could not be saved: '+error.message);}}m.d.close();await refreshInstalledData(true);toast('Update settings saved','ok');});
+    perform(m,'Save controls',async()=>{const chosen={mode:mode.value,delay_days:mode.value==='scheduled'?Number(delay.value):0,maintenance_window:mode.value==='scheduled'?maintenance.value.trim():''};if(chosen.mode==='scheduled'&&!/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(chosen.maintenance_window))throw Error('Enter a maintenance window in HH:MM-HH:MM format');await api(endpoint(id,'update-controls'),json('PUT',{settings:{channel:channel.value,ref:ref.disabled?'':ref.value.trim(),image:image.disabled?'':image.value.trim(),skip:skip.value.split('\n').map(x=>x.trim()).filter(Boolean),postpone_until:until.value?new Date(until.value).toISOString():'',suspended:suspended.checked},policy:chosen}));m.d.close();await refreshInstalledData(true);toast('Update settings saved','ok');});
   };
   window.openUpdatePolicy=window.openUpdateControls;
   function localDate(value){const d=new Date(value);if(!Number.isFinite(d.getTime()))return '';return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);}

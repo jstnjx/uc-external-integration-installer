@@ -150,35 +150,45 @@
     }
     for(const row of rows||[])add(row);
     box.append(btn('Add',()=>add({...defaults})));
-    return ()=>[...list.children].map(row=>Object.fromEntries(columns.map(c=>[c.key,c.type==='checkbox'?row.fields[c.key].checked:c.type==='number'?Number(row.fields[c.key].value):row.fields[c.key].value.trim()])));
+    return ()=>[...list.children].map(row=>Object.fromEntries(columns.map(c=>[c.key,c.type==='checkbox'?row.fields[c.key].checked:c.type==='number'?Number(row.fields[c.key].value):(c.preserve?row.fields[c.key].value:row.fields[c.key].value.trim())])));
   }
-  window.openAdvancedRuntime=async id=>{
-    const m=modal('Advanced container runtime',name(id)),status=p('Loading runtime settings…');m.body.append(status);
+  async function containerSettings(id,expanded=false){
+    const item=INSTALLED.find(i=>i.id===id);if(!item)return;
+    const m=modal('Container settings',name(id)),status=p('Loading container settings…');m.body.append(status);
     try{
       const result=await api(path(id,'advanced-runtime'));if(!m.d.open)return;status.remove();const s=result.settings;
       m.body.append(p('Changes recreate the container using its exact installed image. Existing files are snapshotted and a failed replacement is rolled back.'));
-      const cpu=number(m.body,'CPU limit (cores; blank = unlimited)',s.cpu??'',0.1,256,0.1);
-      const mem=number(m.body,'Memory limit (MiB; blank = unlimited)',s.memory_mb??'',16,1048576);
-      const restart=select(m.body,'Docker restart policy',['no','on-failure','always','unless-stopped'],s.restart);
-      const retries=number(m.body,'On-failure retry limit (0 = unlimited)',s.restart_retries,0,100);
+      const integrationPort=number(m.body,'Integration port',item.port,1,65535);
+      const envGroup=InstallerUI.disclose('Environment variables',m.body,Object.keys(item.env||{}).length>0);
+      const env=listEditor(envGroup,'Variables',Object.entries(item.env||{}).map(([key,value])=>({key,value})),[{key:'key',label:'Name'},{key:'value',label:'Value',preserve:true}],{key:'',value:''});
+      const runtime=InstallerUI.disclose('Advanced runtime',m.body,expanded);
+      const cpu=number(runtime,'CPU limit (cores; blank = unlimited)',s.cpu??'',0.1,256,0.1);
+      const mem=number(runtime,'Memory limit (MiB; blank = unlimited)',s.memory_mb??'',16,1048576);
+      const restart=select(runtime,'Docker restart policy',['no','on-failure','always','unless-stopped'],s.restart);
+      const retries=number(runtime,'On-failure retry limit (0 = unlimited)',s.restart_retries,0,100);
       const syncRestart=()=>{retries.closest('label').hidden=restart.value!=='on-failure';};restart.onchange=syncRestart;syncRestart();
-      const network=select(m.body,'Networking',['host','bridge'],s.network,'Host networking is recommended for discovery/mDNS. Bridge mode publishes the integration port and optional mappings; some drivers require host mode.');
-      const portGroup=InstallerUI.disclose('Additional port mappings',m.body,!!s.ports?.length);
+      const network=select(runtime,'Networking',['host','bridge'],s.network,'Host networking is recommended for discovery/mDNS. Bridge mode publishes the integration port and optional mappings; some drivers require host mode.');
+      const portGroup=InstallerUI.disclose('Additional port mappings',runtime,!!s.ports?.length);
       const ports=listEditor(portGroup,'Bridge ports',s.ports,[{key:'host',label:'Host port',type:'number'},{key:'container',label:'Container port',type:'number'},{key:'protocol',label:'Protocol',type:'select',options:['tcp','udp']}],{host:9999,container:9999,protocol:'tcp'});
-      const mountGroup=InstallerUI.disclose('Persistent volumes',m.body,!!s.mounts?.length);
+      const mountGroup=InstallerUI.disclose('Persistent volumes',runtime,!!s.mounts?.length);
       const mounts=listEditor(mountGroup,'Managed volumes',s.mounts,[{key:'name',label:'Storage name'},{key:'target',label:'Container path'},{key:'read_only',label:'Read-only',type:'checkbox'}],{name:'data',target:'/data',read_only:false});
       mountGroup.append(p('Managed volumes reside inside this instance’s persistent runtime directory and are included in rollback and portable backups.'));
-      const deviceGroup=InstallerUI.disclose('Device passthrough',m.body,!!s.devices?.length);
+      const deviceGroup=InstallerUI.disclose('Device passthrough',runtime,!!s.devices?.length);
       const devices=listEditor(deviceGroup,'Devices',s.devices,[{key:'host',label:'Host /dev path'},{key:'target',label:'Container /dev path'},{key:'permissions',label:'Access',type:'select',options:['r','rw','rwm']}],{host:'/dev/ttyUSB0',target:'/dev/ttyUSB0',permissions:'rw'});
       const syncNetwork=()=>{portGroup.parentElement.hidden=network.value!=='bridge';};network.onchange=syncNetwork;syncNetwork();
       const acknowledged=check(m.body,'I reviewed port mappings, device access and possible downtime.',false);
-      const save=saveAction(m,'Apply runtime settings',async()=>{
-        if(!acknowledged.checked)throw Error('Confirm the runtime changes first');
-        const result=await api(path(id,'advanced-runtime'),json('PUT',{settings:{cpu:cpu.value?Number(cpu.value):null,memory_mb:mem.value?Number(mem.value):null,restart:restart.value,restart_retries:Number(retries.value),network:network.value,ports:network.value==='bridge'?ports():[],mounts:mounts(),devices:devices()}}));
-        showJob(m,result,'Applying runtime settings for '+name(id));
+      const save=saveAction(m,'Apply & restart',async()=>{
+        if(!acknowledged.checked)throw Error('Confirm the container changes first');
+        const entries=env();
+        if(entries.some(r=>!r.key||!/^[A-Za-z_][A-Za-z0-9_]*$/.test(r.key)))throw Error('Enter valid environment variable names');
+        if(new Set(entries.map(r=>r.key)).size!==entries.length)throw Error('Environment variable names must be unique');
+        const result=await api(path(id,'config'),json('POST',{port:Number(integrationPort.value),env:Object.fromEntries(entries.map(r=>[r.key,r.value])),advanced_runtime:{cpu:cpu.value?Number(cpu.value):null,memory_mb:mem.value?Number(mem.value):null,restart:restart.value,restart_retries:Number(retries.value),network:network.value,ports:network.value==='bridge'?ports():[],mounts:mounts(),devices:devices()}}));
+        showJob(m,result,'Applying container settings for '+name(id));
       });save.disabled=true;acknowledged.onchange=()=>save.disabled=!acknowledged.checked;
     }catch(error){status.textContent=error.message;}
-  };
+  }
+  window.openConfig=id=>containerSettings(id,false);
+  window.openAdvancedRuntime=id=>containerSettings(id,true);
   // File editor with optimistic concurrency and retained previous versions.
   window.openConfigFiles=async id=>{
     const m=modal('Configuration file editor',name(id)),status=p('Loading configuration files…');m.body.append(status);

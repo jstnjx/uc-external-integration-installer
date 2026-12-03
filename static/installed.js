@@ -22,7 +22,7 @@
   function instanceActions(it){
     const id=it.id;
     const groups=[
-      ['configuration','Configuration',[['Runtime, resources and network','openAdvancedRuntime'],['Configuration files','openConfigFiles'],['Build profile','openBuildProfile'],['Web UI settings','openWebUISettings'],['Name, icon and tags','openInstancePresentation']]],
+      ['configuration','Configuration',[['Configuration files','openConfigFiles'],['Build profile','openBuildProfile'],['Web UI settings','openWebUISettings'],['Name, icon and tags','openInstancePresentation']]],
       ['remotes','Remotes and entities',[['Entities','openEntityExplorer'],['Dependency analysis','showIntegrationDependencies']]],
       ['versions','Versions and recovery',[['Change version','openVersion'],['Update settings','openUpdateControls'],['Deployment history','openDeploymentHistory'],['Configuration snapshots','openInstanceSnapshots'],['Recovery policy','openRecoveryPolicy'],['Rebuild','rebuild']]],
       ['diagnostics','Diagnostics',[['Connection diagnostics','openConnectionDiagnostics'],['Historical metrics','openInstanceMetrics'],['Inspect container','openContainerInspection'],['Storage usage','openStorageUsage'],['Support bundle','openSupportBundle']]],

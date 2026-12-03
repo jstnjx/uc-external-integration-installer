@@ -79,7 +79,8 @@
         if(cell.version_mismatch)td.append(pill('Version mismatch','conflict'));
         if(cell.stale)td.append(paragraph('Cached / not verified'));
         if(cell.url_mismatch)td.append(paragraph('Registration endpoint differs'));
-        const add=(text,fn,kind='line')=>{const b=btn(text,fn,kind);b.disabled=activeCell.has(key)||!cell.reachable;actions.append(b);};
+        let destination=actions;
+        const add=(text,fn,kind='line')=>{const b=btn(text,fn,kind);b.disabled=activeCell.has(key)||!cell.reachable;destination.append(b);};
         if(cell.status==='unregistered'){
           add('Register',()=>matrixRegister(row,cell),'primary');
         }else if(cell.registered&&cell.external){
@@ -87,8 +88,11 @@
             if(cell.expected_url)add('Repair URL',()=>matrixRepair(row,cell,true));
           }else if(cell.status!=='unknown'){
             add('Configure',()=>openIntegrationSetup(row.instance_id,cell.remote_id));
-            if(cell.status!=='setup_required')add('Reconnect',()=>matrixRepair(row,cell,false));
             if(cell.version_mismatch)add('Refresh driver',()=>matrixRepair(row,cell,true));
+          }
+          destination=InstallerUI.disclose('More',actions,false);
+          if(!cell.url_mismatch&&cell.status!=='unknown'){
+            if(cell.status!=='setup_required')add('Reconnect',()=>matrixRepair(row,cell,false));
             add('Entities',()=>openEntityExplorer(row.instance_id,cell.remote_id));
           }
           add('Unregister',()=>unregisterDriver(cell.remote_id,row.driver_id),'danger');

@@ -55,6 +55,11 @@ class P2Fixture(Fixture):
                 response = self.make_job("advanced-config")
             else:
                 response = {"settings": self.runtime}
+        elif path.endswith("/config") and method == "POST":
+            self.runtime = data["advanced_runtime"]
+            self.installed[0]["env"] = data["env"]
+            self.installed[0]["port"] = data["port"]
+            response = self.make_job("reconfigure")
         elif path.endswith("/config-files"):
             response = {"files": [{"path": "settings.json", "size": 20, "editable": True}], "truncated": False}
         elif path.endswith("/config-file"):
@@ -144,7 +149,7 @@ def main():
             d.get_by_label("Memory limit (MiB; blank = unlimited)", exact=True).fill("128")
             d.get_by_label("Networking", exact=False).select_option("bridge")
             d.get_by_text("I reviewed port mappings, device access and possible downtime.", exact=True).click()
-            d.get_by_role("button", name="Apply runtime settings").click()
+            d.get_by_role("button", name="Apply & restart").click()
             expect(d).to_have_count(0)
             assert fixture.runtime["cpu"] == 0.5 and fixture.runtime["network"] == "bridge"
             close_drawer()

@@ -57,6 +57,27 @@ class P2ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 409, response.text)
         self.assertEqual(app.JOBS, {})
 
+    def test_combined_container_settings_queue_one_transaction(self):
+        with patch.object(app,"resolve_port",return_value=8001), patch.object(app,"_enqueue") as enqueue:
+            response = self.client.post("/api/instances/a/config",headers=self.auth,json={
+                "port":8001,"env":{"EXAMPLE":"value"},"advanced_runtime":{"network":"bridge","cpu":0.5}})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(enqueue.call_count,1)
+        recipe=enqueue.call_args.args[1]
+        self.assertEqual(recipe["port"],8001)
+        self.assertEqual(recipe["env"],{"EXAMPLE":"value"})
+        self.assertEqual(recipe["runtime"]["network"],"bridge")
+        self.assertEqual(recipe["runtime"]["cpu"],0.5)
+
+    def test_combined_update_settings_save_atomically(self):
+        with patch.object(app,"save_state") as save:
+            response=self.client.put("/api/instances/a/update-controls",headers=self.auth,json={
+                "settings":{"channel":"release","skip":["v2"]},"policy":{"mode":"stable"}})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(save.call_count,1)
+        self.assertEqual(self.record["update_policy"]["mode"],"stable")
+        self.assertEqual(self.record["update_controls"]["skip"],["v2"])
+
     def test_config_file_etag_rejected_before_operation(self):
         response = self.client.put("/api/instances/a/config-file", headers=self.auth,
                                    json={"path": "settings.json", "content": "{}", "etag": "stale"})

@@ -542,8 +542,8 @@ function addInstance(integrationId) {
   $('cfgTitle').textContent='Add instance — '+(it.name||integrationId);
   $('cfgSub').textContent='Independent port, configuration and driver ID';
   $('cfgPort').value='';$('envList').innerHTML='';
-  _cfgFields(true,true,true);$('cfgSubmit').textContent='Review installation';
-  showWorkspacePanel('cfgBack');loadVersionOptions(integrationId,'latest');
+  _cfgFields(true,true,true);$('cfgSubmit').textContent='Install';
+  showWorkspacePanel('cfgBack');window.prepareInstallForm?.('cfgBack');loadVersionOptions(integrationId,'latest');
 }
 async function removeIntegration(id) {
   const it = INSTALLED.find(x => x.id === id);

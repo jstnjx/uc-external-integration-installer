@@ -1517,6 +1517,7 @@ class Job:
                 "created": self.created,
                 "updated": self.updated,
                 "port": self.port,
+                "extra_ports": sorted(getattr(self,"extra_ports",set())),
             }
 
 
@@ -1583,6 +1584,7 @@ def _recover_queued_jobs():
         job = Job(row["kind"], row["integration_id"])
         job.id = row["id"]
         job.port = row.get("port")
+        job.extra_ports = {tuple(p) for p in row.get("extra_ports",[])}
         job.created = row["created"]
         job.lines = row.get("lines", [])
         job.persistent = True
@@ -1622,7 +1624,9 @@ def _queue_worker():
                 elif recipe["action"] == "config":
                     if not _port_free(recipe["port"], exclude=iid):
                         raise RuntimeError("Queued port is no longer available")
-                    do_reconfigure(rec, recipe["port"], recipe["env"], job)
+                    runtime = _validated_runtime(entry_from_record(rec), recipe["port"], recipe.get("runtime",rec.get("advanced_runtime")),check_devices=True)
+                    job.extra_ports = _reserve_mappings(iid, runtime, rec)
+                    do_reconfigure(rec, recipe["port"], recipe["env"], job, runtime)
                 else:
                     raise RuntimeError("Unsupported queued operation")
             if job.status == "running":
@@ -2277,7 +2281,7 @@ def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
         job.finish("error", f"ERROR: {exc}")
 
 
-def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], job: Job):
+def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], job: Job, advanced_runtime=None):
     """Re-run an existing instance with new port/env, reusing its resolved image."""
     try:
         job.stage(20, "Reconfiguring runtime")
@@ -2291,7 +2295,7 @@ def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], jo
         desired = _desired_restore_state(rec["id"]) if existing is None else None
         _run_container(entry, rec["instance_id"], rec.get("instance", 1), image, source,
                        port, extra_env, entrypoint, job, version, rec.get("stack"),
-                       advanced_runtime=rec.get("advanced_runtime") or {}, restore_state=desired)
+                       advanced_runtime=advanced_runtime if advanced_runtime is not None else rec.get("advanced_runtime") or {}, restore_state=desired)
         if desired is not None:
             HISTORY.suspend(rec["id"], desired not in ("running", "restarting"))
         job.finish("success")
@@ -2648,6 +2652,7 @@ class CustomRepositoryInstallBody(BaseModel):
 class ConfigBody(BaseModel):
     port: int | None = None
     env: dict[str, str] = {}
+    advanced_runtime: dict[str, Any] | None = None
 
 
 class RebuildBody(BaseModel):
@@ -3036,9 +3041,18 @@ def api_config(instance_id: str, body: ConfigBody) -> dict[str, str]:
         raise HTTPException(404, "Instance is not installed")
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
+    _ensure_instance_idle(instance_id)
     port = resolve_port(body.port or int(rec.get("port") or 0), instance_id=instance_id)
+    try:
+        runtime = _validated_runtime(entry_from_record(rec), port,
+                                     body.advanced_runtime if body.advanced_runtime is not None else rec.get("advanced_runtime"),
+                                     check_devices=body.advanced_runtime is not None)
+    except (ValueError,TypeError,OSError) as exc:
+        raise HTTPException(400,str(exc))
+    ports = _reserve_mappings(instance_id, runtime, rec)
     job = new_job("reconfigure", instance_id, port)
-    _enqueue(job, {"action":"config","port":port,"env":body.env,"expected":rec.get("updated_at")})
+    job.extra_ports = ports
+    _enqueue(job, {"action":"config","port":port,"env":body.env,"runtime":runtime,"expected":rec.get("updated_at")})
     return {"job_id": job.id}
 
 
@@ -5392,6 +5406,7 @@ def _rebuild_channel(rec, job, entry, controls, expected=None):
 
 class UpdateControlsBody(BaseModel):
     settings: dict[str, Any]
+    policy: UpdatePolicyBody | None = None
 
 
 @app.get("/api/instances/{instance_id}/update-controls", dependencies=[Depends(require_token)])
@@ -5416,6 +5431,15 @@ def api_save_update_controls(instance_id: str, body: UpdateControlsBody):
             raise HTTPException(400,"GitHub source required for Git channels")
         if value["channel"] == "image" and external_runtime_profile(entry_from_record(rec)).get("patch_driver_metadata"):
             raise HTTPException(400,"This integration requires source driver metadata patching")
+        if body.policy is not None:
+            policy = body.policy
+            if policy.mode not in {"off","notify","stable","prerelease","scheduled"}:
+                raise HTTPException(400,"Invalid update policy")
+            window = policy.maintenance_window.strip()
+            if policy.mode == "scheduled" and not re.fullmatch(r"([01]\\d|2[0-3]):[0-5]\\d-([01]\\d|2[0-3]):[0-5]\\d", window):
+                raise HTTPException(400,"Maintenance window must be HH:MM-HH:MM")
+            rec["update_policy"] = {"mode":policy.mode,"delay_days":max(0,int(policy.delay_days)),"maintenance_window":window}
+            rec["auto_update"] = policy.mode in {"stable","prerelease","scheduled"}
         rec["update_controls"] = value
         save_state(state)
     record_event("state",instance_id,"Update controls changed")
