@@ -20,3 +20,5 @@
 .roadmap-preflight p{margin:5px 0}
 .roadmap-dialog textarea{font-family:var(--mono)}
 @media(max-width:720px){.roadmap-nav-group{flex:1 1 43%}.roadmap-nav-tools kbd{display:none}}
+
+.roadmap-header-redundant {display:none!important}

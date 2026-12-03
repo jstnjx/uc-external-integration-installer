@@ -134,3 +134,47 @@ def support_zip(sections,secrets=()):
         for name,value in sections.items():
             archive.writestr(name+".json",json.dumps(scrub(value,secrets),ensure_ascii=False,indent=2))
     return stream.getvalue()
+
+def local_dependency_checks(root):
+    """Check explicitly local dependencies; do not pretend to resolve packages."""
+    from pathlib import Path
+    root=Path(root).resolve()
+    issues=[]
+    files=list(root.glob("requirements*.txt"))[:20]
+    seen=set()
+    def check(origin,value):
+        if value.startswith("file:"):
+            value=value[5:]
+        if not value or "://" in value or value.startswith("git+"):
+            return
+        target=(origin.parent/value).resolve()
+        if not target.is_relative_to(root):
+            issues.append(f"{origin.name}: local path {value} is outside build context")
+        elif not target.exists():
+            issues.append(f"{origin.name}: local path {value} does not exist in inspected checkout")
+    while files and len(seen)<50:
+        path=files.pop()
+        if path in seen or not path.is_file() or not path.resolve().is_relative_to(root) or path.stat().st_size>256*1024:
+            continue
+        seen.add(path)
+        for line in path.read_text(errors="replace").splitlines():
+            line=line.split(" #",1)[0].strip()
+            if line.startswith(("-r ","--requirement ")):
+                value=line.split(None,1)[1]
+                check(path,value)
+                files.append(path.parent/value)
+            else:
+                value=re.sub(r"^(?:-e|--editable)\s+","",line)
+                if value.startswith(("./","../","file:")):
+                    check(path,value.split(";",1)[0].strip())
+    package=root/"package.json"
+    if package.is_file() and package.resolve().is_relative_to(root) and package.stat().st_size<=256*1024:
+        try:
+            data=json.loads(package.read_text())
+            for key in ("dependencies","devDependencies","optionalDependencies"):
+                for value in (data.get(key) or {}).values():
+                    if isinstance(value,str) and value.startswith(("file:","link:")):
+                        check(package,value.split(":",1)[1])
+        except (ValueError,TypeError,AttributeError):
+            issues.append("package.json could not be parsed")
+    return list(dict.fromkeys(issues))[:50]

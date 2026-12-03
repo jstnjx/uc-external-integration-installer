@@ -64,12 +64,12 @@ from installer_services.backup import backup_archive, restore_backup, restore_in
 from installer_services.connectivity import RemoteConnectivity, tcp_probe, websocket_probe, result as connectivity_result
 from installer_services.deployment import atomic_json, deploy, journals, recover
 from installer_services.entities import CoreRead, dependencies, command_definitions, quote, entity_view
-from installer_services.management import matrix, validate_web_ui, discover_web_ui, ReleaseNotes, registration_etag
+from installer_services.management import matrix, validate_web_ui, discover_web_ui, ReleaseNotes, registration_etag, public_driver_url
 from installer_services.batch import Batch
 from installer_services.monitoring import History, DEFAULT_POLICY, normalize_policy
 from installer_services.operations_store import OperationsStore
 from installer_services.vault import read as vault_read, write as vault_write, VaultError, Sessions
-from installer_services.remaining import build_profile, update_controls, apply_exclusions, presentation, scrub, support_zip
+from installer_services.remaining import build_profile, update_controls, apply_exclusions, presentation, scrub, support_zip, local_dependency_checks
 from installer_services.advanced import (normalize_runtime, docker_options, managed_mounts, config_files,
     read_config, write_config, validate_text, tree_size, inspection, instance_name)
 from installer_services.repository_auth import RepositoryCredentials, repo_key
@@ -1891,6 +1891,8 @@ def _build_image(entry: dict[str, Any], job: Job, version: str = "latest",
     tag = f"uc-local/{image_name}:{safe}"
     client = get_docker()
     source_dir = _source_build_dir(app_dir, entry, job)
+    for issue in local_dependency_checks(source_dir):
+        job.log("Source dependency check: "+issue)
     _enrich_custom_entry(entry, source_dir, job)
     backups: list[tuple[Path, bytes]] = []
     if external_driver_id:
@@ -2018,7 +2020,7 @@ def _run_container(
     port: int, extra_env: dict[str, str], entrypoint: str | None, job: Job,
     version: str = "latest", stack: str | None = None, platform: str | None = None,
     selection: str | None = None, advanced_runtime: dict | None = None,
-    prepare_change=None, restore_state: str | None = None,
+    prepare_change=None, restore_state: str | None = None, record_patch=None,
 ):
     integration_id = entry["id"]
     cfg = CONFIG_DIR / instance_id
@@ -2088,6 +2090,10 @@ def _run_container(
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
+    if record_patch:
+        current.update({k:v for k,v in record_patch.items() if k in ("update_policy","auto_update","update_controls")})
+    if any(iid != instance_id and r.get("driver_id")==driver_id for iid,r in load_state()["integrations"].items()):
+        raise RuntimeError("Driver identifier is already allocated to another instance")
     service = _connectivity_service()
     job.stage(60, "Capturing Remote registration baseline")
     known_remotes = set()
@@ -2200,7 +2206,7 @@ def _run_container(
 def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
                extra_env: dict[str, str], job: Job, version: str = "latest",
                reuse: bool = False, selection: str | None = None, prepare_change=None,
-               advanced_runtime=None, force_source=False):
+               advanced_runtime=None, force_source=False, record_patch=None):
     try:
         if _install_lock.locked():
             job.log("Another install is in progress — queued, waiting ...")
@@ -2234,10 +2240,11 @@ def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
                 if sib:
                     job.log(f"Reusing image {sib['image']} from {sib.get('label', sib['id'])} "
                             f"({sib.get('source')})")
-                    _run_container(entry, instance_id, ordinal, sib["image"], sib.get("source", "image"),
+                    job.source_commit = sib.get("source_commit")
+                    _run_container(entry, instance_id, ordinal, sib.get("image_id") or sib["image"], sib.get("source", "image"),
                                    port, extra_env, sib.get("entrypoint") or None, job, version,
                                    sib.get("stack"), selection=selection, prepare_change=prepare_change,
-                                   advanced_runtime=advanced_runtime)
+                                   advanced_runtime=advanced_runtime, record_patch=record_patch)
                     job.finish("success")
                     return
 
@@ -2263,10 +2270,10 @@ def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
             label = instance_label(entry.get("name", entry["id"]), ordinal)
             _run_container(entry, instance_id, ordinal, image, source, port,
                            extra_env, entrypoint, job, version, stack, selection=selection,
-                           prepare_change=prepare_change, advanced_runtime=advanced_runtime)
+                           prepare_change=prepare_change, advanced_runtime=advanced_runtime, record_patch=record_patch)
         job.finish("success")
     except Exception as exc:  # noqa: BLE001
-        record_event("error", instance_id, f"install failed: {exc}")
+        record_event("error", instance_id, scrub(f"install failed: {exc}",getattr(job,"redact",())))
         job.finish("error", f"ERROR: {exc}")
 
 
@@ -2275,7 +2282,7 @@ def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], jo
     try:
         job.stage(20, "Reconfiguring runtime")
         integration_id = rec.get("integration_id", rec["id"])
-        entry = resolve_integration_entry(integration_id) or entry_from_record(rec)
+        entry = entry_from_record(rec)
         existing = _container_for(rec["instance_id"])
         image = (existing.image.id if existing and existing.image else rec.get("image_id")) or rec.get("image") or image_from_repo(rec.get("repository", ""))
         source = rec.get("source", "ghcr")
@@ -5631,7 +5638,38 @@ def api_install_compatibility(body: CompatibilityBody):
                 git = shutil.which("git")
                 add("git","ok" if git else "error","Git available" if git else "Git is required for source builds")
                 add("build","ok" if shutil.which("nixpacks") else "warning","Nixpacks available for automatic builds" if shutil.which("nixpacks") else "Nixpacks unavailable; repository Dockerfile or supported built-in recipe required")
-                add("dependencies","unknown","Repository dependencies, base images and build instructions are verified by the actual source build")
+                if git:
+                    try:
+                        import tempfile
+                        with tempfile.TemporaryDirectory(prefix="uc-preflight-",dir=DATA_DIR) as tmp:
+                            root=Path(tmp)/"source"
+                            repo=normalize_repository_url(entry["repository"])
+                            git_env=REPO_CREDENTIALS.git_environment(repo) or os.environ.copy()
+                            git_env["GIT_TERMINAL_PROMPT"]="0"
+                            args=["git","-c","protocol.file.allow=never","clone","--depth","1","--no-recurse-submodules"]
+                            exact_commit=bool(re.fullmatch(r"[a-fA-F0-9]{40}",version))
+                            if version != "latest" and not exact_commit:
+                                args.extend(["--branch",version])
+                            subprocess.run(args+["--",repo,str(root)],env=git_env,check=True,capture_output=True,timeout=25)
+                            if exact_commit:
+                                subprocess.run(["git","-C",str(root),"fetch","--depth","1","origin",version],env=git_env,check=True,capture_output=True,timeout=20)
+                                subprocess.run(["git","-C",str(root),"checkout","--detach","FETCH_HEAD"],env=git_env,check=True,capture_output=True,timeout=10)
+                            sub=profile.get("source_subdir") or ""
+                            source=(root/sub).resolve()
+                            if not source.is_relative_to(root.resolve()) or not source.is_dir():
+                                add("source","error","Configured source directory is absent or escapes repository")
+                            else:
+                                dockerfile=profile.get("dockerfile")
+                                if dockerfile and (not (source/dockerfile).resolve().is_relative_to(source) or not (source/dockerfile).is_file()):
+                                    add("build","error","Configured Dockerfile is absent or outside build context")
+                                issues=local_dependency_checks(source)
+                                for issue in issues:
+                                    add("dependencies","warning",issue)
+                                if not issues:
+                                    add("dependencies","ok","Referenced local Python/Node package paths exist in inspected checkout")
+                                add("dependencies","unknown","Remote packages, generated paths, submodules and actual build compatibility require build validation")
+                    except Exception as exc:
+                        add("dependencies","unknown",f"Source inspection unavailable ({type(exc).__name__}); dependencies will be checked during the build")
             wanted = (entry.get("build_profile") or {}).get("platform")
             if wanted and wanted != host:
                 add("platform","warning",f"Build requests {wanted}; emulation/runtime compatibility must be verified")
@@ -5662,17 +5700,10 @@ def _duplicate_worker(rec,entry,iid,ordinal,port,body,job,source_job):
         version = rec.get("version") or "latest" if body.copy_version else "latest"
         env = dict(rec.get("env") or {}) if body.copy_environment else {}
         job.redact = tuple(env.values())
+        policy={k:rec.get(k) for k in ("update_policy","auto_update","update_controls")} if body.copy_policy else None
         do_install(entry,iid,ordinal,port,env,job,version,reuse=False,
                    selection=version_selection(rec) if body.copy_version else "latest",
-                   prepare_change=prepare if body.copy_config else None)
-        if job.status=="success" and body.copy_policy:
-            with _state_lock:
-                state=load_state()
-                target=state["integrations"][iid]
-                target["update_policy"]=rec.get("update_policy")
-                target["auto_update"]=bool(rec.get("auto_update"))
-                target["update_controls"]=rec.get("update_controls")
-                save_state(state)
+                   prepare_change=prepare if body.copy_config else None,record_patch=policy)
     except Exception as exc:
         job.finish("error",f"Duplication failed: {exc}")
     finally:
@@ -5728,7 +5759,7 @@ def api_registration_repair():
             # of ownership by this installer.
             rows.append({"remote_id":rid,"remote_name":remote.get("name") or rid,
                          "driver_id":driver.get("driver_id"),"name":driver.get("name"),
-                         "driver_url":scrub(driver.get("driver_url")),"driver_state":driver.get("driver_state"),
+                         "driver_url":public_driver_url(driver.get("driver_url")),"driver_state":driver.get("driver_state"),
                          "stale":not state.get("reachable"),"registration_etag":registration_etag(driver)})
     return _integration_setup_response({"unmatched":rows})
 
@@ -6422,7 +6453,7 @@ def _auto_update_instance(iid: str, target: str) -> None:
             if not rec:
                 return
             upd = compute_update(rec)
-            if upd.get("blocked") or not update_due(update_policy(rec), upd) or upd.get("latest_version") != target:
+            if upd.get("auto_blocked") or not update_due(update_policy(rec), upd) or upd.get("latest_version") != target:
                 return
             container = _container_for(iid)
             if container is None or container.status != "running":
@@ -6573,7 +6604,7 @@ def _alert_monitor() -> None:
                     if upd.get("update_available"):
                         target = upd.get("latest_version")
                         policy = update_policy(rec)
-                        if not upd.get("blocked") and update_due(policy, upd) and target and iid not in _autoupdate_inflight and time.monotonic() >= _autoupdate_retry_after.get(iid, 0):
+                        if not upd.get("auto_blocked") and update_due(policy, upd) and target and iid not in _autoupdate_inflight and time.monotonic() >= _autoupdate_retry_after.get(iid, 0):
                             container = _container_for(iid)
                             if container is None or container.status != "running":
                                 continue
