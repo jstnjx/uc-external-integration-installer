@@ -141,3 +141,15 @@ dialog::backdrop{background:rgba(0,0,0,.7);backdrop-filter:blur(3px)}
 @media(max-width:900px){#updatesRows .integration-row-main{grid-template-columns:auto minmax(0,1fr)}#updatesRows .integration-row-actions{grid-column:2;max-width:none;padding:0 12px 12px 18px;justify-content:flex-start}#updatesRows .integration-row-actions .hint{text-align:left}}
 @media(max-width:760px){main{padding:16px 12px 90px}.bar-inner{gap:8px;padding:10px 12px}.header-actions{width:100%;justify-content:flex-start;gap:5px;padding:0}.header-actions .nav-action{width:36px;min-height:36px;flex:none}.workspace-nav{gap:6px}.workspace-meta{margin-left:0}.workspace-nav .tabs.roadmap-nav-groups{width:100%;gap:3px}.roadmap-nav-group{border:0;padding:0;margin:0;gap:3px}.roadmap-nav-group .tab{padding:7px 9px;font-size:12px}.control-bar{flex-direction:row;align-items:stretch}.control-bar>.search{flex:1 1 100%}.control-bar select.filter{flex:1 1 140px}.installed-controls .view-switch{flex:1 1 auto}.section-head{flex-direction:row;align-items:flex-start}.section-head>div:first-child{flex-basis:100%}.section-actions{width:auto}.section-actions .btn{flex:0 1 auto}.integration-row-main{flex-wrap:nowrap}.integration-row-content{padding:12px 10px}.integration-row-chevron{width:34px;flex-basis:34px}.integration-row-state{margin:12px 0 12px 9px;width:4px}.integration-row-head{padding-right:25px}.integration-title-actions{flex-wrap:wrap}.p1-entity-layout{grid-template-columns:minmax(0,1fr)}.p1-matrix-table td,.p1-matrix-table th{min-width:145px}.p1-matrix-table th:first-child{min-width:120px}.workspace-view>.foot{position:static}.operation-drawer{max-height:75dvh}.dialog-body,.instance-details-dialog .details{padding:12px}.dialog-head,.dialog-foot{padding:12px}.details-sections>section{padding:10px}.p2-metric-selection{max-height:130px}}
 @media(max-width:380px){.brand h1{font-size:14px}.tab .count{margin-left:3px}.integration-row-head{gap:5px}.instance-quick-actions .btn{flex:1 1 115px}.dialog-foot .btn{flex:1 1 auto}}
+
+.install-remote-options{margin:18px 0;padding:14px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--soft)}
+.install-remote-options h3{margin:0;color:var(--ink);font-size:14px;font-weight:600}
+.install-remote-options>.hint{margin:4px 0 10px}
+.install-result-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
+.install-result-row>div{min-width:0;flex:1}
+.install-result-row p{margin:3px 0;overflow-wrap:anywhere}
+#iwContent progress{margin:12px 0 16px}
+#cfgInstallAdvanced{margin:12px 0}
+#cfgInstallAdvanced .field{margin-bottom:14px}
+.dialog-body .feature-disclosure{margin:8px 0}
+.dialog-body .feature-disclosure .p2-section{border:0;padding:0;background:transparent;margin:0}

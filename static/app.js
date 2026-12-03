@@ -643,6 +643,7 @@ function _cfgFields(version, port, env) {
   $('cfgVersionField').style.display = version ? 'block' : 'none';
   $('cfgPortField').style.display = port ? 'block' : 'none';
   $('cfgEnvField').style.display = env ? 'block' : 'none';
+  window.syncInstallForm?.();
 }
 function openInstall(id) {
   const it = REGISTRY.integrations.find(x => x.id === id); if (!it) return;
@@ -651,8 +652,9 @@ function openInstall(id) {
   $('cfgSub').textContent = id;
   $('cfgPort').value = ''; $('envList').innerHTML = '';
   _cfgFields(true, true, true);
-  $('cfgSubmit').textContent = 'Review installation';
+  $('cfgSubmit').textContent = 'Install';
   showWorkspacePanel('cfgBack');
+  window.prepareInstallForm?.('cfgBack');
   loadVersionOptions(id, 'latest');
 }
 function openVersion(id) {
@@ -696,6 +698,7 @@ function openRepositoryInstall() {
   $('repoEnvList').innerHTML = '';
   const advanced = document.querySelector('#repoBack .repo-advanced'); if (advanced) advanced.open = false;
   showWorkspacePanel('repoBack');
+  window.prepareInstallForm?.('repoBack');
   setTimeout(() => $('repoUrl') && $('repoUrl').focus(), 50);
 }
 async function submitRepositoryInstall() {
@@ -721,7 +724,7 @@ async function submitRepositoryInstall() {
   if(typeof openInstallWizard==='function'){
     openInstallWizard({label:body.name||repository,version:body.ref,port:body.port,
       envCount:Object.keys(body.env).length,path:'/api/custom-integrations/install',
-      sourcePanel:'repoBack',body});
+      sourcePanel:'repoBack',body,...(window.installFormSelection?.('repoBack')||{})});
     return;
   }
   const button = $('repoSubmit');
@@ -746,7 +749,7 @@ async function submitConfig() {
     path = '/api/integrations/' + encodeURIComponent(cfgTarget) + (cfgMode==='add'?'/add-instance':'/install');
     if(typeof openInstallWizard==='function'){
       const it=REGISTRY.integrations.find(x=>x.id===cfgTarget)||INSTALLED.find(x=>(x.integration_id||x.id)===cfgTarget);
-      openInstallWizard({label:it?.name||cfgTarget,version:body.version,port:body.port,envCount:Object.keys(body.env).length,path,sourcePanel:'cfgBack',body});return;
+      openInstallWizard({label:it?.name||cfgTarget,version:body.version,port:body.port,envCount:Object.keys(body.env).length,path,sourcePanel:'cfgBack',body,...(window.installFormSelection?.('cfgBack')||{})});return;
     }
   } else if (cfgMode === 'version') {
     body = { version: $('cfgVersion').value || 'latest' };

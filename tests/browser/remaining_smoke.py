@@ -72,6 +72,7 @@ def main():
             dialog=page.locator("dialog[open]")
             dialog.get_by_label("Update channel").select_option("branch")
             dialog.get_by_label("Git branch or full commit SHA").fill("main")
+            dialog.get_by_text("Exclusions and postponement",exact=True).click()
             dialog.get_by_label("Temporarily suspend automatic updates").check()
             dialog.get_by_role("button",name="Save controls").click()
             expect(dialog).to_have_count(0)

@@ -77,20 +77,27 @@
     if(!data.history?.length)m.body.append(p('No recorded previous deployments yet.'));
   };
   window.openUpdateControls=async id=>{
-    const m=modal('Update channels and exclusions',name(id));let data;try{data=await load(m,endpoint(id,'update-controls'));}catch{return;}
+    const m=modal('Update settings',name(id));let data;try{data=await load(m,endpoint(id,'update-controls'));}catch{return;}
     if(!m.d.open)return;
+    const policy=inst(id)?.update_policy||{mode:inst(id)?.auto_update?'stable':'off'};
+    const mode=select(m.body,'Automatic updates',[['off','Manual only'],['notify','Notify only'],['stable','Install stable releases'],['prerelease','Install stable and pre-releases'],['scheduled','Scheduled stable updates']],policy.mode||'off');
+    const schedule=el('div');m.body.append(schedule);
+    const delay=input(schedule,'Delay after release (days)',policy.delay_days||0,'number');delay.min=0;delay.max=365;
+    const maintenance=input(schedule,'Maintenance window',policy.maintenance_window||'','text','HH:MM-HH:MM, 24-hour time');
     const s=data.settings||{},channel=select(m.body,'Update channel',[['release','Registry releases (policy determines stable/pre-release)'],['branch','GitHub branch'],['commit','Exact Git commit'],['image','Custom Docker image tag']],s.channel||'release');
     const ref=input(m.body,'Git branch or full commit SHA',s.ref||''),image=input(m.body,'Docker image with explicit tag',s.image||'','text','Example: ghcr.io/owner/integration:nightly');
-    const skip=textarea(m.body,'Excluded versions or target digests (one per line)',(s.skip||[]).join('\n'));
+    const exclusions=InstallerUI.disclose('Exclusions and postponement',m.body,!!(s.skip?.length||s.postpone_until||s.suspended));
+    const skip=textarea(exclusions,'Excluded versions or target digests (one per line)',(s.skip||[]).join('\n'));
     const target=UPDATES[id]?.latest_version;
-    if(target)m.body.append(btn('Exclude current target '+String(target).slice(0,20),()=>{const rows=skip.value.split('\n').filter(Boolean);if(!rows.includes(target))rows.push(target);skip.value=rows.join('\n');}));
-    const until=input(m.body,'Postpone until',s.postpone_until?localDate(s.postpone_until):'','datetime-local');
-    const suspended=check(m.body,'Temporarily suspend automatic updates',!!s.suspended);
-    function sync(){ref.disabled=!['branch','commit'].includes(channel.value);image.disabled=channel.value!=='image';}
-    channel.onchange=sync;sync();
-    m.body.append(p('Custom Git channels resolve to immutable commits; image tags resolve to registry digests. The automatic update policy is configured separately. Rebuild uses the tracked channel; an explicit version change is still available.'));
-    perform(m,'Save controls',async()=>{await api(endpoint(id,'update-controls'),json('PUT',{settings:{channel:channel.value,ref:ref.disabled?'':ref.value.trim(),image:image.disabled?'':image.value.trim(),skip:skip.value.split('\n').map(x=>x.trim()).filter(Boolean),postpone_until:until.value?new Date(until.value).toISOString():'',suspended:suspended.checked}}));m.d.close();await refreshInstalledData(true);toast('Update controls saved','ok');});
+    if(target)exclusions.append(btn('Exclude current target '+String(target).slice(0,20),()=>{const rows=skip.value.split('\n').filter(Boolean);if(!rows.includes(target))rows.push(target);skip.value=rows.join('\n');}));
+    const until=input(exclusions,'Postpone until',s.postpone_until?localDate(s.postpone_until):'','datetime-local');
+    const suspended=check(exclusions,'Temporarily suspend automatic updates',!!s.suspended);
+    function sync(){ref.disabled=!['branch','commit'].includes(channel.value);ref.closest('label').hidden=ref.disabled;image.disabled=channel.value!=='image';image.closest('label').hidden=image.disabled;schedule.hidden=mode.value!=='scheduled';}
+    channel.onchange=mode.onchange=sync;sync();
+    m.body.append(p('Branches and image tags track immutable commit or image digests. Manual version changes remain available from the instance.'));
+    perform(m,'Save controls',async()=>{const chosen={mode:mode.value,delay_days:mode.value==='scheduled'?Number(delay.value):0,maintenance_window:mode.value==='scheduled'?maintenance.value.trim():''};if(chosen.mode==='scheduled'&&!/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(chosen.maintenance_window))throw Error('Enter a maintenance window in HH:MM-HH:MM format');await api(endpoint(id,'update-controls'),json('PUT',{settings:{channel:channel.value,ref:ref.disabled?'':ref.value.trim(),image:image.disabled?'':image.value.trim(),skip:skip.value.split('\n').map(x=>x.trim()).filter(Boolean),postpone_until:until.value?new Date(until.value).toISOString():'',suspended:suspended.checked}}));if(chosen.mode!==policy.mode||chosen.delay_days!==(policy.delay_days||0)||chosen.maintenance_window!==(policy.maintenance_window||'')){try{await api(endpoint(id,'update-policy'),json('PUT',chosen));}catch(error){throw Error('Channel/exclusions saved, but automatic update policy could not be saved: '+error.message);}}m.d.close();await refreshInstalledData(true);toast('Update settings saved','ok');});
   };
+  window.openUpdatePolicy=window.openUpdateControls;
   function localDate(value){const d=new Date(value);if(!Number.isFinite(d.getTime()))return '';return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);}
   // Unmatched registration review is deliberately never automatic deletion.
   let unmatchedBusy=false;

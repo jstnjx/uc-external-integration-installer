@@ -161,15 +161,20 @@
       const mem=number(m.body,'Memory limit (MiB; blank = unlimited)',s.memory_mb??'',16,1048576);
       const restart=select(m.body,'Docker restart policy',['no','on-failure','always','unless-stopped'],s.restart);
       const retries=number(m.body,'On-failure retry limit (0 = unlimited)',s.restart_retries,0,100);
+      const syncRestart=()=>{retries.closest('label').hidden=restart.value!=='on-failure';};restart.onchange=syncRestart;syncRestart();
       const network=select(m.body,'Networking',['host','bridge'],s.network,'Host networking is recommended for discovery/mDNS. Bridge mode publishes the integration port and optional mappings; some drivers require host mode.');
-      const ports=listEditor(m.body,'Additional bridge port mappings',s.ports,[{key:'host',label:'Host port',type:'number'},{key:'container',label:'Container port',type:'number'},{key:'protocol',label:'Protocol',type:'select',options:['tcp','udp']}],{host:9999,container:9999,protocol:'tcp'});
-      const mounts=listEditor(m.body,'Managed persistent volumes',s.mounts,[{key:'name',label:'Storage name'},{key:'target',label:'Container path'},{key:'read_only',label:'Read-only',type:'checkbox'}],{name:'data',target:'/data',read_only:false});
-      m.body.append(p('Managed volumes reside inside this instance’s persistent runtime directory and are included in rollback and portable backups.'));
-      const devices=listEditor(m.body,'Device passthrough',s.devices,[{key:'host',label:'Host /dev path'},{key:'target',label:'Container /dev path'},{key:'permissions',label:'Access',type:'select',options:['r','rw','rwm']}],{host:'/dev/ttyUSB0',target:'/dev/ttyUSB0',permissions:'rw'});
+      const portGroup=InstallerUI.disclose('Additional port mappings',m.body,!!s.ports?.length);
+      const ports=listEditor(portGroup,'Bridge ports',s.ports,[{key:'host',label:'Host port',type:'number'},{key:'container',label:'Container port',type:'number'},{key:'protocol',label:'Protocol',type:'select',options:['tcp','udp']}],{host:9999,container:9999,protocol:'tcp'});
+      const mountGroup=InstallerUI.disclose('Persistent volumes',m.body,!!s.mounts?.length);
+      const mounts=listEditor(mountGroup,'Managed volumes',s.mounts,[{key:'name',label:'Storage name'},{key:'target',label:'Container path'},{key:'read_only',label:'Read-only',type:'checkbox'}],{name:'data',target:'/data',read_only:false});
+      mountGroup.append(p('Managed volumes reside inside this instance’s persistent runtime directory and are included in rollback and portable backups.'));
+      const deviceGroup=InstallerUI.disclose('Device passthrough',m.body,!!s.devices?.length);
+      const devices=listEditor(deviceGroup,'Devices',s.devices,[{key:'host',label:'Host /dev path'},{key:'target',label:'Container /dev path'},{key:'permissions',label:'Access',type:'select',options:['r','rw','rwm']}],{host:'/dev/ttyUSB0',target:'/dev/ttyUSB0',permissions:'rw'});
+      const syncNetwork=()=>{portGroup.parentElement.hidden=network.value!=='bridge';};network.onchange=syncNetwork;syncNetwork();
       const acknowledged=check(m.body,'I reviewed port mappings, device access and possible downtime.',false);
       const save=saveAction(m,'Apply runtime settings',async()=>{
         if(!acknowledged.checked)throw Error('Confirm the runtime changes first');
-        const result=await api(path(id,'advanced-runtime'),json('PUT',{settings:{cpu:cpu.value?Number(cpu.value):null,memory_mb:mem.value?Number(mem.value):null,restart:restart.value,restart_retries:Number(retries.value),network:network.value,ports:ports(),mounts:mounts(),devices:devices()}}));
+        const result=await api(path(id,'advanced-runtime'),json('PUT',{settings:{cpu:cpu.value?Number(cpu.value):null,memory_mb:mem.value?Number(mem.value):null,restart:restart.value,restart_retries:Number(retries.value),network:network.value,ports:network.value==='bridge'?ports():[],mounts:mounts(),devices:devices()}}));
         showJob(m,result,'Applying runtime settings for '+name(id));
       });save.disabled=true;acknowledged.onchange=()=>save.disabled=!acknowledged.checked;
     }catch(error){status.textContent=error.message;}
