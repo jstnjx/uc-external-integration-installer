@@ -410,6 +410,18 @@ off-host copy fails, the local encrypted backup is retained and the operation
 reports the copy failure. Live credentials and network access to a destination
 must be tested in the deployment environment.
 
+**Browse** an existing archive or use **Browse backup file** to upload an
+encrypted archive for read-only inspection. Enter its passphrase to authenticate
+the entire archive, then navigate folders, filter entries, preview UTF-8 text
+(up to 1 MiB) and download individual regular files (up to 32 MiB).
+JSON previews are formatted without altering the backup. Links and special
+files are never followed; nothing is extracted, restored or applied to Docker.
+Unlocked sessions expire after 15 minutes or when closed; at most two may be
+open at once. Decrypted data uses an anonymous temporary file, automatically
+released even if the Linux installer process exits. Use HTTPS or a trusted
+local connection; previews and downloaded files may contain secrets.
+Large archives may require significant temporary free space and indexing time.
+
 **Restore to this host** is intentionally limited to an empty installer with
 no managed containers or existing persistent files. On a replacement host,
 install the installer with Docker, open Backups, select the encrypted archive

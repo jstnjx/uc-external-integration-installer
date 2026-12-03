@@ -4935,6 +4935,11 @@ class PortableBackupBody(BaseModel):
     passphrase: str
 
 
+from installer_services.backup_viewer import BackupViews, ViewerBusy, ViewerExpired, MAX_PREVIEW, MAX_DOWNLOAD
+
+_backup_views = BackupViews()
+
+
 @app.get("/api/backups", dependencies=[Depends(require_token)])
 def api_portable_backups():
     return _integration_setup_response({"schedule": public_schedule(_backup_schedule()),
@@ -4962,6 +4967,100 @@ def api_backup_schedule(body: BackupScheduleBody):
 @serialize_allocation
 def api_create_portable_backup(body: PortableBackupBody):
     return _queue_backup(body.passphrase)
+
+
+
+class BackupViewQuery(BaseModel):
+    folder: str = ""
+    offset: int = 0
+    query: str = ""
+    path: str = ""
+
+
+def _viewer_error(exc):
+    if isinstance(exc, ViewerExpired):
+        return HTTPException(410, "Backup viewer is locked or expired; unlock it again")
+    if isinstance(exc, ViewerBusy):
+        return HTTPException(429, "Two backup viewers are already open; close one first")
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(404, "Backup or archive entry not found")
+    if isinstance(exc, ValueError):
+        return HTTPException(400, str(exc))
+    return HTTPException(400, "Could not authenticate or read the backup. Check the passphrase and archive.")
+
+
+@app.post("/api/backups/view/open", dependencies=[Depends(require_token)])
+def api_open_backup_view(request: Request, passphrase: str = Form(...),
+                         filename: str = Form(""), file: UploadFile | None = File(None)):
+    if not 12 <= len(passphrase) <= 1024 or bool(filename) == bool(file):
+        raise HTTPException(400, "Select one backup and enter its passphrase")
+    auth = request.headers.get("authorization", "")
+    try:
+        if file is not None:
+            name = Path(file.filename or "backup.ucbackup").name
+            if not name.lower().endswith(".ucbackup"):
+                raise ValueError("Select an encrypted .ucbackup file")
+            ticket, view = _backup_views.open(file.file, passphrase, DATA_DIR, name, auth)
+        else:
+            source = backup_path(BACKUP_DIR, filename)
+            with source.open("rb") as stream:
+                ticket, view = _backup_views.open(stream, passphrase, DATA_DIR, source.name, auth)
+        return _integration_setup_response({"ticket": ticket, "name": view.name,
+                                            "expires_in": 900, **view.listing("", 0, "")})
+    except Exception as exc:
+        raise _viewer_error(exc) from None
+    finally:
+        if file is not None:
+            file.file.close()
+
+
+@app.post("/api/backups/view/list", dependencies=[Depends(require_token)])
+def api_list_backup_view(body: BackupViewQuery, request: Request):
+    try:
+        view = _backup_views.get(request.headers.get("x-backup-view", ""), request.headers.get("authorization", ""))
+        if not 0 <= body.offset <= 500000 or len(body.query) > 256:
+            raise ValueError("Invalid viewer filter")
+        return _integration_setup_response(view.listing(body.folder, body.offset, body.query))
+    except Exception as exc:
+        raise _viewer_error(exc) from None
+
+
+@app.post("/api/backups/view/preview", dependencies=[Depends(require_token)])
+def api_preview_backup_view(body: BackupViewQuery, request: Request):
+    try:
+        view = _backup_views.get(request.headers.get("x-backup-view", ""), request.headers.get("authorization", ""))
+        data = view.read(body.path, MAX_PREVIEW)
+        if b"\0" in data:
+            raise ValueError("Binary files cannot be previewed; download the file instead")
+        try:
+            content = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("Only UTF-8 text files can be previewed") from None
+        return _integration_setup_response({"path": body.path, "content": content})
+    except Exception as exc:
+        raise _viewer_error(exc) from None
+
+
+@app.post("/api/backups/view/download", dependencies=[Depends(require_token)])
+def api_download_backup_view(body: BackupViewQuery, request: Request):
+    try:
+        view = _backup_views.get(request.headers.get("x-backup-view", ""), request.headers.get("authorization", ""))
+        data = view.read(body.path, MAX_DOWNLOAD)
+        name = urllib.parse.quote(body.path.rsplit("/", 1)[-1], safe="")
+        return Response(data, media_type="application/octet-stream",
+                        headers={"Content-Disposition": "attachment; filename*=UTF-8''" + name,
+                                 "Cache-Control": "no-store"})
+    except Exception as exc:
+        raise _viewer_error(exc) from None
+
+
+@app.post("/api/backups/view/close", dependencies=[Depends(require_token)])
+def api_close_backup_view(request: Request):
+    try:
+        _backup_views.close(request.headers.get("x-backup-view", ""), request.headers.get("authorization", ""))
+    except ViewerExpired:
+        pass
+    return {"closed": True}
 
 
 @app.post("/api/backups/{filename}/download-ticket", dependencies=[Depends(require_token)])

@@ -53,38 +53,47 @@ def encrypt_archive(source, destination, password):
         os.fsync(dst.fileno())
 
 
+def decrypt_stream(src, dst, password):
+    """Authenticate the complete ciphertext before exposing the output."""
+    src.seek(0, os.SEEK_END)
+    length = src.tell() - HEADER_SIZE - TAG_SIZE
+    src.seek(0)
+    header = src.read(HEADER_SIZE)
+    if len(header) != HEADER_SIZE or not header.startswith(MAGIC):
+        raise ValueError("Unsupported encrypted backup format")
+    if length < 1:
+        raise ValueError("Truncated encrypted backup")
+    src.seek(-TAG_SIZE, os.SEEK_END)
+    tag = src.read(TAG_SIZE)
+    src.seek(HEADER_SIZE)
+    salt = header[len(MAGIC):len(MAGIC)+16]
+    nonce = header[-12:]
+    decryptor = Cipher(algorithms.AES(password_key(password, salt)), modes.GCM(nonce, tag)).decryptor()
+    decryptor.authenticate_additional_data(header)
+    remaining = length
+    while remaining:
+        chunk = src.read(min(BLOCK, remaining))
+        if not chunk:
+            raise ValueError("Truncated encrypted backup")
+        remaining -= len(chunk)
+        dst.write(decryptor.update(chunk))
+    dst.write(decryptor.finalize())
+    dst.flush()
+
+
 def decrypt_archive(source, destination, password):
     """Authenticate all ciphertext before allowing any archive extraction."""
     source, destination = Path(source), Path(destination)
+    created = False
     try:
-        with source.open("rb") as src:
-            header = src.read(HEADER_SIZE)
-            if len(header) != HEADER_SIZE or not header.startswith(MAGIC):
-                raise ValueError("Unsupported encrypted backup format")
-            length = source.stat().st_size - HEADER_SIZE - TAG_SIZE
-            if length < 1:
-                raise ValueError("Truncated encrypted backup")
-            src.seek(-TAG_SIZE, os.SEEK_END)
-            tag = src.read(TAG_SIZE)
-            src.seek(HEADER_SIZE)
-            salt = header[len(MAGIC):len(MAGIC)+16]
-            nonce = header[-12:]
-            decryptor = Cipher(algorithms.AES(password_key(password, salt)), modes.GCM(nonce, tag)).decryptor()
-            decryptor.authenticate_additional_data(header)
-            with destination.open("xb") as dst:
-                os.chmod(destination, 0o600)
-                remaining = length
-                while remaining:
-                    chunk = src.read(min(BLOCK, remaining))
-                    if not chunk:
-                        raise ValueError("Truncated encrypted backup")
-                    remaining -= len(chunk)
-                    dst.write(decryptor.update(chunk))
-                dst.write(decryptor.finalize())
-                dst.flush()
-                os.fsync(dst.fileno())
+        with source.open("rb") as src, destination.open("xb") as dst:
+            created = True
+            os.chmod(destination, 0o600)
+            decrypt_stream(src, dst, password)
+            os.fsync(dst.fileno())
     except Exception:
-        destination.unlink(missing_ok=True)
+        if created:
+            destination.unlink(missing_ok=True)
         raise
 
 

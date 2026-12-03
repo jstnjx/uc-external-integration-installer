@@ -140,7 +140,7 @@
 </section>
 <section id="backups" style="display:none">
 <div class="section-head"><div><h3>Backups and disaster recovery</h3><p>Encrypted portable archives with exact Docker images, runtime data and installer settings.</p></div><div class="section-actions"><button class="btn btn-line" onclick="openDisasterRestore()">Restore to this host</button><button class="btn btn-primary" onclick="openCreateBackup()">Create backup</button></div></div>
-<div class="backup-tools"><button class="btn btn-line btn-sm" onclick="openBackupSchedule()">Schedule</button><button class="btn btn-line btn-sm" onclick="openBackupDestination()">Destination</button><button class="btn btn-line btn-sm" onclick="downloadDeploymentManifest()">Export manifest</button></div><div id="backupNotice"></div><p class="hint" id="backupStatus" role="status"></p><div id="backupScheduleSummary" class="p2-section"></div><div id="backupRows" class="rows"></div><div id="restoreRows"></div>
+<div class="backup-tools"><button class="btn btn-line btn-sm" onclick="openBackupViewer()">Browse backup file</button><button class="btn btn-line btn-sm" onclick="openBackupSchedule()">Schedule</button><button class="btn btn-line btn-sm" onclick="openBackupDestination()">Destination</button><button class="btn btn-line btn-sm" onclick="downloadDeploymentManifest()">Export manifest</button></div><div id="backupNotice"></div><p class="hint" id="backupStatus" role="status"></p><div id="backupScheduleSummary" class="p2-section"></div><div id="backupRows" class="rows"></div><div id="restoreRows"></div>
 </section>
 </div><div class="workspace-panel" data-workspace-panel="true" id="cfgBack">
 <div class="workspace-view">
@@ -525,8 +525,8 @@
 <script src="/static/management.js?v=ui8"></script>
 <script src="/static/install-wizard.js?v=ui5"></script>
 <link rel="stylesheet" href="/static/operations-p2.css?v=1">
-<script src="/static/operations-p2.js?v=ui9"></script>
-<link rel="stylesheet" href="/static/roadmap.css?v=ui8">
+<script src="/static/operations-p2.js?v=ui10"></script>
+<link rel="stylesheet" href="/static/roadmap.css?v=ui10">
 <script src="/static/roadmap.js?v=ui5"></script>
 </body>
 </html>

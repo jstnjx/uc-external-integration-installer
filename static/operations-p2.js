@@ -308,6 +308,7 @@
     for(const item of backupData.files||[]){
       const row=el('article',null,'p2-backup-row'),text=el('div');
       text.append(el('strong',item.name),p(bytes(item.size)+' · '+date(item.created_at)));row.append(text);
+      row.append(btn('Browse',()=>openBackupViewer(item.name)));
       row.append(btn('Download',async()=>{
         try{const ticket=await api('/api/backups/'+enc(item.name)+'/download-ticket',{method:'POST'});const link=el('a');link.href=ticket.url;link.referrerPolicy='no-referrer';link.download=item.name;document.body.append(link);link.click();link.remove();}catch(error){toast(error.message,'bad');}
       }));
@@ -329,6 +330,95 @@
       for(const [id,rec] of missing){const row=el('div',null,'p2-backup-row');row.append(el('strong',name(id)),p(rec.state||'unknown'),btn('Advanced runtime',()=>openAdvancedRuntime(id)),btn('Recreate',async()=>{try{const result=await api('/api/backups/recreate/'+enc(id),{method:'POST'});followJob(result.job_id,'Recreating '+name(id));}catch(error){toast(error.message,'bad');}},'primary'));box.append(row);}
     }
   }
+  // Read-only backup browser; capability stays in memory and is closed on exit.
+  window.openBackupViewer=(filename='')=>{
+    const m=modal('Backup viewer',filename||'Inspect an encrypted archive');
+    m.body.append(p('Read-only access. Backups may contain passwords, tokens and other secrets. Use a trusted connection and keep downloaded files private.'));
+    const form=el('div'), content=el('div'), feedback=p('');
+    m.body.append(form,feedback,content);
+    const file=el('input');file.type='file';file.accept='.ucbackup';
+    if(!filename)field(form,'Encrypted backup archive',file);
+    const password=input(form,'Backup passphrase','','password');password.autocomplete='off';
+    let ticket='', generation=0, timer=null, folder='', offset=0, query='';
+    const viewHeaders=()=>headers({'X-Backup-View':ticket});
+    const call=(action,body={})=>api('/api/backups/view/'+action,{method:'POST',headers:viewHeaders(),body:JSON.stringify(body),timeout:600000});
+    function closeTicket(value){
+      if(value)fetch('/api/backups/view/close',{method:'POST',headers:headers({'X-Backup-View':value}),keepalive:true}).catch(()=>{});
+    }
+    function lock(message){
+      generation++;clearTimeout(timer);const old=ticket;ticket='';closeTicket(old);
+      password.value='';content.replaceChildren();form.hidden=false;unlock.disabled=false;
+      feedback.textContent=message||'Backup locked.';
+    }
+    m.d.addEventListener('close',()=>{lock();password.value='';},{once:true});
+    const lockBtn=btn('Lock backup',()=>lock());lockBtn.hidden=true;m.foot.prepend(lockBtn);
+    const status=el('div',null,'backup-view-toolbar'), list=el('div',null,'backup-view-list'), preview=el('div',null,'backup-view-preview');
+    const crumb=el('strong','/'), search=el('input');search.type='search';search.placeholder='Filter this folder';search.setAttribute('aria-label','Filter backup entries');
+    const prev=btn('Previous',()=>navigate(folder,Math.max(0,offset-200),query)), next=btn('Next',()=>navigate(folder,offset+200,query));
+    const paging=el('div',null,'backup-view-toolbar'), count=p('');
+    paging.append(prev,count,next);
+    const up=btn('Up',()=>navigate(folder.split('/').slice(0,-1).join('/')));
+    status.append(up,crumb,search);
+    const layout=el('div',null,'backup-view-layout');layout.append(list,preview);
+    function showError(error){
+      if(error.status===410||error.status===401){lock(error.message);lockBtn.hidden=true;}
+      else feedback.textContent=error.message;
+    }
+    async function navigate(path='',start=0,filter=''){
+      if(!ticket)return;
+      const g=++generation;feedback.textContent='Loading folder…';preview.replaceChildren();
+      try{const data=await call('list',{folder:path,offset:start,query:filter});if(g===generation)render(data,filter);}
+      catch(error){if(g===generation)showError(error);}
+    }
+    async function inspect(row){
+      const g=++generation;preview.replaceChildren(el('strong',row.name),p(bytes(row.size)));
+      const download=btn('Download file',async()=>{
+        download.disabled=true;
+        try{
+          const response=await fetch('/api/backups/view/download',{method:'POST',headers:viewHeaders(),body:JSON.stringify({path:row.path})});
+          if(!response.ok){const data=await response.json();throw Object.assign(Error(data.detail||'Download failed'),{status:response.status});}
+          if(g!==generation)return;
+          const url=URL.createObjectURL(await response.blob());
+          const link=el('a');link.href=url;link.download=row.name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+        }catch(error){showError(error);}finally{download.disabled=false;}
+      });
+      download.disabled=row.size>32*1024*1024;preview.append(download);
+      if(row.size>1024*1024){preview.append(p('Preview limited to 1 MiB. Individual downloads limited to 32 MiB.'));return;}
+      try{
+        const data=await call('preview',{path:row.path});if(g!==generation)return;
+        const pre=el('pre',formatConfig(row.path,data.content),'backup-view-code mono');
+        preview.append(pre);
+      }catch(error){if(g===generation){if(error.status===410||error.status===401)showError(error);else preview.append(p(error.message));}}
+    }
+    function render(data,filter=''){
+      folder=data.folder;offset=data.offset;query=filter;crumb.textContent='/'+folder;search.value=query;up.disabled=!folder;
+      list.replaceChildren();feedback.textContent='Unlocked · read-only · expires after 15 minutes';
+      for(const row of data.entries){
+        const line=el('button',null,'backup-view-entry');line.type='button';
+        line.append(el('span',row.kind==='folder'?'folder':row.kind==='link'?'link':'description','material-symbols-outlined'),el('span',row.name),el('small',row.kind==='file'?bytes(row.size):row.kind));
+        line.disabled=row.kind==='link';line.onclick=()=>row.kind==='folder'?navigate(row.path):inspect(row);list.append(line);
+      }
+      if(!data.entries.length)list.append(p('No entries in this folder.'));
+      count.textContent=(data.total?offset+1:0)+'–'+Math.min(offset+200,data.total)+' of '+data.total;prev.disabled=offset===0;next.disabled=offset+200>=data.total;
+    }
+    search.oninput=()=>navigate(folder,0,search.value);
+    const unlock=btn('Unlock backup',async()=>{
+      if(password.value.length<12||(!filename&&!file.files[0])){feedback.textContent='Select an archive and enter its passphrase.';return;}
+      unlock.disabled=true;feedback.textContent='Authenticating and indexing archive… Large backups may take several minutes.';
+      const g=++generation, fd=new FormData();fd.append('passphrase',password.value);
+      if(filename)fd.append('filename',filename);else fd.append('file',file.files[0]);
+      password.value='';
+      const h=headers();delete h['Content-Type'];
+      try{
+        const data=await api('/api/backups/view/open',{method:'POST',headers:h,body:fd,timeout:600000});
+        if(!m.d.open||g!==generation){closeTicket(data.ticket);return;}
+        ticket=data.ticket;form.hidden=true;lockBtn.hidden=false;content.replaceChildren(status,layout,paging);preview.replaceChildren(p('Select a file to preview it.'));
+        render(data);timer=setTimeout(()=>{lock('Backup session expired. Unlock again to continue.');lockBtn.hidden=true;},data.expires_in*1000);
+      }catch(error){if(g===generation)feedback.textContent=error.message;}
+      finally{if(g===generation)unlock.disabled=false;}
+    },'primary');
+    form.append(unlock);
+  };
   window.openBackupSchedule=async()=>{
     const m=modal('Scheduled encrypted backups','Backup policy');
     try{
