@@ -110,7 +110,7 @@ class Fixture:
         elif path.endswith("/web-ui"):
             if method == "PUT":
                 self.installed[0]["web_ui"] = data
-            response = {"settings": self.installed[0].get("web_ui", {})}
+            response = {"settings": self.installed[0].get("web_ui", {}), "candidates": [{"scheme": "http", "port": 9999, "path": "/", "status": 200}]}
         elif path.endswith("/release-notes"):
             response = {"available": True, "name": "Version 2", "body": "## Breaking changes\n<script>throw Error('unsafe')</script>",
                         "breaking_changes": ["## Breaking changes"], "published_at": "2026-01-01T00:00:00Z",
@@ -207,6 +207,7 @@ def main():
 
             page.evaluate("openWebUISettings('example')")
             dialog = page.locator("dialog[open]").last
+            expect(dialog.get_by_role("button", name="HTTP :9999")).to_be_visible()
             dialog.get_by_role("button", name="Detect HTTP interfaces").click()
             dialog.get_by_role("button", name="HTTP :9999").click()
             dialog.get_by_text("Open inside an isolated sandboxed frame (optional)").click()

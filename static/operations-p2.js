@@ -200,8 +200,10 @@
     const indent=()=>'\n'+'  '.repeat(depth);
     for(let i=0;i<tokens.length;i++){
       const token=tokens[i], previous=tokens[i-1], next=tokens[i+1];
+      if(result.length>2*1024*1024)return raw;
       if(token==='{'||token==='['){
         result+=token;depth++;
+        if(depth>128)return raw;
         if(next!==(token==='{'?'}':']'))result+=indent();
       }else if(token==='}'||token===']'){
         depth--;
@@ -211,7 +213,7 @@
       else if(token===':')result+=': ';
       else result+=token;
     }
-    return result;
+    return result.length<=2*1024*1024?result:raw;
   }
   // File editor with optimistic concurrency and retained previous versions.
   window.openConfigFiles=async id=>{
@@ -222,8 +224,8 @@
       const picker=select(m.body,'Configuration file',[['','Select a file'],...data.files.filter(f=>f.editable).map(f=>[f.path,f.path+' · '+bytes(f.size)])],'');
       const area=el('textarea');area.rows=16;area.spellcheck=false;area.className='mono p2-editor';field(m.body,'File contents',area);
       const tools=el('div',null,'config-editor-tools');
-      const original=btn('Show original',()=>{area.value=rawContent;feedback.textContent='Original file content loaded.';});
-      const beautify=btn('Beautify JSON',()=>{area.value=formatConfig(file||'',area.value);feedback.textContent='Formatted JSON; save only if you intend to change the file.';});
+      const original=btn('Show original',async()=>{if(area.value!==formattedContent&&area.value!==rawContent){const answer=await uiConfirm({title:'Discard unsaved edits?',message:'Return to the original file content?',confirmText:'Show original'});if(!answer.confirmed)return;}area.value=rawContent;feedback.textContent='Original file content loaded.';});
+      const beautify=btn('Beautify JSON',()=>{area.value=formatConfig(file||'',area.value);feedback.textContent='Formatted preview. Unedited original content is preserved on save.';});
       tools.append(original,beautify);m.body.append(tools);
       original.disabled=beautify.disabled=true;
       const versionBox=section(m.body,'Previous versions'),feedback=p('');m.body.append(feedback);
