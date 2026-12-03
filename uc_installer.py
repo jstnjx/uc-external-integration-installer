@@ -1489,7 +1489,7 @@ def serialize_allocation(fn):
 
 
 def new_job(kind: str, integration_id: str, port: int | None = None) -> Job:
-    if kind != "update" and _deployment_pending(integration_id):
+    if kind not in ("update", "deployment-recovery") and _deployment_pending(integration_id):
         raise HTTPException(409, "Deployment recovery is required; open Connection diagnostics")
     job = Job(kind, integration_id)
     job.port = port
@@ -2008,6 +2008,14 @@ def _ensure_instance_idle(instance_id):
         raise HTTPException(409, "Deployment recovery is required; open Connection diagnostics")
 
 
+def _ensure_maintenance_idle():
+    with _jobs_lock:
+        if any(j.status == "running" for j in JOBS.values()):
+            raise HTTPException(409, "Wait for active integration operations to finish")
+    if journals(DEPLOYMENT_DIR):
+        raise HTTPException(409, "Resolve pending deployment recovery first")
+
+
 def _runtime_ws_path(entry):
     ws_path = str(external_runtime_profile(entry).get("ws_path") or "").strip()
     if ws_path and not ws_path.startswith("/"):
@@ -2150,7 +2158,10 @@ def _run_container(
            previous=previous, existing=existing, paths=_deployment_paths(instance_id),
            baseline=baseline, lookup=_container_for, prepare=prepare, create=create,
            verify=verify, commit_record=lambda: record_integration(current),
-           restore_record=_restore_deployment_record, remote_verify=service.verify)
+           restore_record=_restore_deployment_record, remote_verify=service.verify,
+           prior_ready=bool(existing and existing.status == "running" and prev.get("port")
+                            and _tcp_port_accepting(int(prev["port"]))),
+           verify_restored=_verify_restored_container)
     record_event("install", instance_id, f"{label} started on port {port} ({source})")
     _request_snapshots("remotes", "overview")
     job.log("Done.")
@@ -2360,6 +2371,8 @@ def do_install_archive(data: bytes, filename: str, job: Job):
                 with _jobs_lock:
                     job.port = port
                     job.integration_id = instance_id
+            if _deployment_pending(instance_id):
+                raise RuntimeError("Deployment recovery is required before replacing this archive")
             job.stage(60, "Archive image built")
             _run_container(entry, instance_id, 1, tag, "archive", port, {}, None, job,
                            str(ver), "archive", platform=plat)
@@ -3870,9 +3883,15 @@ def api_integration_setup_abort(rid: str, instance_id: str):
     return _integration_setup_response({"ok": True})
 
 
+def _verify_restored_container(container, previous, job):
+    if previous and previous.get("port"):
+        _verify_container_started(container, job, int(previous["port"]))
+
+
 def _recover_deployment(journal, job):
     return recover(journal, _deployment_paths(journal.data["instance_id"]), _container_for,
-                   _restore_deployment_record, _connectivity_service().verify, job)
+                   _restore_deployment_record, _connectivity_service().verify, job,
+                   verify_restored=_verify_restored_container)
 
 
 @app.get("/api/instances/{instance_id}/connectivity", dependencies=[Depends(require_token)])
@@ -3911,26 +3930,38 @@ def api_instance_connectivity(instance_id: str):
     return _integration_setup_response(result)
 
 
+def _recovery_summary():
+    with _jobs_lock:
+        busy = {j.integration_id for j in JOBS.values() if j.status == "running"}
+    return [{"instance_id": j.data["instance_id"], "phase": j.data["phase"]}
+            for j in journals(DEPLOYMENT_DIR) if j.data["instance_id"] not in busy]
+
+
+@app.get("/api/deployments/recovery", dependencies=[Depends(require_token)])
+def api_deployments_recovery():
+    return _integration_setup_response({"pending": _recovery_summary()})
+
+
+def _do_deployment_recovery(instance_id, job):
+    try:
+        job.stage(30, "Restoring previous deployment or finalizing committed deployment")
+        for journal in _deployment_pending(instance_id):
+            _recover_deployment(journal, job)
+        record_event("state", instance_id, "Deployment recovery completed")
+        job.finish("success", "Deployment recovery completed")
+    except Exception as exc:
+        record_event("error", instance_id, f"Deployment recovery failed ({type(exc).__name__})")
+        job.finish("error", f"Recovery incomplete: {type(exc).__name__}; original journal retained")
+
+
 @app.post("/api/instances/{instance_id}/deployment-recovery", dependencies=[Depends(require_token)])
 @serialize_allocation
 def api_deployment_recovery(instance_id: str):
-    with _jobs_lock:
-        if any(j.integration_id == instance_id and j.status == "running" for j in JOBS.values()):
-            raise HTTPException(409, "Instance operation in progress")
-    pending = _deployment_pending(instance_id)
-    if not pending:
-        return {"recovered": [], "pending": False}
-    job = Job("deployment-recovery", instance_id)
-    recovered = []
-    for journal in pending:
-        try:
-            recovered.append(_recover_deployment(journal, job))
-        except Exception as exc:
-            record_event("error", instance_id, f"Deployment recovery failed ({type(exc).__name__})")
-            raise HTTPException(409, f"Recovery incomplete: {type(exc).__name__}; original journal retained")
-    record_event("state", instance_id, "Deployment recovery completed")
-    _request_snapshots("runtime", "stats", "remotes", "updates", "overview")
-    return {"recovered": recovered, "pending": False}
+    if not _deployment_pending(instance_id):
+        return {"pending": False}
+    job = new_job("deployment-recovery", instance_id)
+    threading.Thread(target=_do_deployment_recovery, args=(instance_id, job), daemon=True).start()
+    return {"job_id": job.id, "pending": True}
 
 
 # ---- comprehensive health overview ------------------------------------------
@@ -4261,17 +4292,19 @@ def api_backup():
 @app.post("/api/restore", dependencies=[Depends(require_token)])
 async def api_restore(file: UploadFile = File(...)) -> dict[str, Any]:
     data = await file.read()
-    try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
-            _safe_extract(tar, DATA_DIR, only="state.json")
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
-            _safe_extract(tar, DATA_DIR, only="config")
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
-            _safe_extract(tar, DATA_DIR, only="integration-data")
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(400, f"Invalid backup archive: {exc}")
-    record_event("state", None, "restored config, integration data, and state from backup")
-    return {"status": "restored", "note": "Rebuild instances to recreate their containers."}
+    with _allocation_lock:
+        _ensure_maintenance_idle()
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+                _safe_extract(tar, DATA_DIR, only="state.json")
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+                _safe_extract(tar, DATA_DIR, only="config")
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+                _safe_extract(tar, DATA_DIR, only="integration-data")
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(400, f"Invalid backup archive: {exc}")
+        record_event("state", None, "restored config, integration data, and state from backup")
+        return {"status": "restored", "note": "Rebuild instances to recreate their containers."}
 
 
 @app.get("/api/instances/{instance_id}/backup", dependencies=[Depends(require_token)])
@@ -4295,37 +4328,38 @@ async def api_instance_restore(instance_id: str, file: UploadFile = File(...)) -
     if instance_id not in load_state()["integrations"]:
         raise HTTPException(404, "Instance is not installed")
     data = await file.read()
-    destinations = {
-        "config": CONFIG_DIR / instance_id,
-        "integration-data": RUNTIME_DATA_DIR / instance_id,
-    }
-    for dest in destinations.values():
-        dest.mkdir(parents=True, exist_ok=True)
-    try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
-            for section, dest in destinations.items():
-                base = dest.resolve()
-                marker = section + "/"
-                for member in tar.getmembers():
-                    if marker not in member.name:
-                        continue
-                    rel = member.name.split(marker, 1)[1]
-                    if not rel:
-                        continue
-                    target = (dest / rel).resolve()
-                    if not str(target).startswith(str(base)):
-                        continue
-                    original_name = member.name
-                    try:
-                        member.name = rel
-                        tar.extract(member, dest)
-                    finally:
-                        member.name = original_name
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(400, f"Invalid backup archive: {exc}")
-    record_event("state", instance_id, "restored instance config and integration data from backup")
-    return {"status": "restored", "note": "Restart or rebuild the instance to apply."}
-
+    with _allocation_lock:
+        _ensure_instance_idle(instance_id)
+        destinations = {
+            "config": CONFIG_DIR / instance_id,
+            "integration-data": RUNTIME_DATA_DIR / instance_id,
+        }
+        for dest in destinations.values():
+            dest.mkdir(parents=True, exist_ok=True)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+                for section, dest in destinations.items():
+                    base = dest.resolve()
+                    marker = section + "/"
+                    for member in tar.getmembers():
+                        if marker not in member.name:
+                            continue
+                        rel = member.name.split(marker, 1)[1]
+                        if not rel:
+                            continue
+                        target = (dest / rel).resolve()
+                        if not str(target).startswith(str(base)):
+                            continue
+                        original_name = member.name
+                        try:
+                            member.name = rel
+                            tar.extract(member, dest)
+                        finally:
+                            member.name = original_name
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(400, f"Invalid backup archive: {exc}")
+        record_event("state", instance_id, "restored instance config and integration data from backup")
+        return {"status": "restored", "note": "Restart or rebuild the instance to apply."}
 
 
 class ReconcileOptions(BaseModel):
@@ -4340,7 +4374,9 @@ class PruneOptions(BaseModel):
     build_cache: bool = False
 
 @app.post("/api/maintenance/prune", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_prune(options: PruneOptions | None = None) -> dict[str, Any]:
+    _ensure_maintenance_idle()
     options = options or PruneOptions()
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
@@ -4376,7 +4412,9 @@ def api_prune(options: PruneOptions | None = None) -> dict[str, Any]:
 
 
 @app.post("/api/maintenance/reconcile", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_reconcile(options: ReconcileOptions | None = None) -> dict[str, Any]:
+    _ensure_maintenance_idle()
     options = options or ReconcileOptions()
     before = set(load_state()["integrations"])
     if options.adopt:
@@ -4879,6 +4917,7 @@ def api_dashboard():
             "registrations":api_registrations(), "stats":api_stats(),
             "updates":api_updates(), "remotes":api_remotes_list(),
             "remote_health":_remote_health_overview(),
+            "deployment_recovery":_recovery_summary(),
             "health":health(), "installer_update":api_update_status(),
             "cache":{name:slot.read()[1] for name,slot in _snapshots.items()}}
 

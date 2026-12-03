@@ -147,6 +147,8 @@ class RemoteConnectivity:
             expected = self.expected_url(remote, previous)
             driver = self._read(remote, previous["driver_id"])
             if not self._owns(driver, previous, expected):
+                if driver is not None:
+                    job.log(f"WARNING: Remote {rid} has a conflicting registration; not modifying it")
                 return None
             if current.get("driver_id") != previous.get("driver_id"):
                 raise RuntimeError("Deployment would change a registered driver ID")
@@ -155,14 +157,23 @@ class RemoteConnectivity:
             if not url or not new_url:
                 raise RuntimeError("Cannot determine registered driver URL")
             # Refuse to replace an integration during a native setup session.
-            response = self.request(remote, "GET", "/intg/setup/" +
-                                    urllib.parse.quote(str(previous["driver_id"]), safe=""), timeout=4)
-            if response.status_code == 200:
-                state = response.json().get("state")
-                if state in ("NEW", "SETUP", "WAIT_USER_ACTION"):
-                    raise RuntimeError("Native integration setup is currently running")
-            elif response.status_code not in (404, 405, 501):
-                response.raise_for_status()
+            try:
+                response = self.request(remote, "GET", "/intg/setup/" +
+                                        urllib.parse.quote(str(previous["driver_id"]), safe=""), timeout=4)
+                if response.status_code == 200:
+                    state = response.json().get("state")
+                elif response.status_code in (404, 405, 501):
+                    state = None
+                else:
+                    response.raise_for_status()
+                    state = None
+            except Exception:
+                # A known registration must not disappear from the baseline
+                # merely because its setup-status endpoint is unavailable.
+                job.log(f"WARNING: Remote {rid} setup status could not be checked")
+                state = None
+            if state in ("NEW", "SETUP", "WAIT_USER_ACTION"):
+                raise RuntimeError("Native integration setup is currently running")
             return {"remote_id": rid, "driver_id": previous["driver_id"],
                     "old_url": url, "new_url": new_url,
                     "state": str(driver.get("driver_state") or "UNKNOWN").upper(),

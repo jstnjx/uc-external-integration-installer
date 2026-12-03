@@ -1,0 +1,9 @@
+/* Live per-instance diagnostics and interrupted-deployment recovery banner. */
+.connectivity-dialog h3 { margin: 18px 0 8px; }
+.connectivity-dialog h4 { margin: 14px 0 4px; color: var(--muted); }
+.connectivity-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line); }
+.connectivity-row > div { min-width: 0; overflow-wrap: anywhere; }
+.connectivity-row p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+.connectivity-row .state-pill { flex-shrink: 0; max-width: 48%; white-space: normal; text-align: center; }
+.deployment-recovery-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 12px; margin: 10px 0; border: 1px solid var(--line); border-radius: var(--r-md); color: var(--yellow); background: var(--soft); }
+.deployment-recovery-notice[hidden] { display: none; }

@@ -87,7 +87,7 @@ class DeploymentJournal:
         self.data = updated
 
     @classmethod
-    def create(cls, root, job_id, instance_id, previous, old_id, old_state, baseline):
+    def create(cls, root, job_id, instance_id, previous, old_id, old_state, baseline, prior_ready=False):
         if Path(instance_id).name != instance_id or instance_id in ("", ".", ".."):
             raise ValueError("Invalid integration instance ID")
         root = Path(root)
@@ -97,7 +97,8 @@ class DeploymentJournal:
         directory.mkdir(mode=0o700)
         _sync_dir(root)
         journal = cls(directory, {"instance_id": instance_id, "previous": previous,
-                                  "old_id": old_id, "old_state": old_state, "baseline": baseline})
+                                  "old_id": old_id, "old_state": old_state, "baseline": baseline,
+                                  "prior_ready": prior_ready})
         journal.save("created")
         return journal
 
@@ -140,7 +141,14 @@ def journals(root):
     root = Path(root)
     if not root.exists():
         return []
-    return [DeploymentJournal.read(p.parent) for p in sorted(root.glob("*/journal.json"))]
+    out = []
+    for path in sorted(root.glob("*/journal.json")):
+        try:
+            out.append(DeploymentJournal.read(path.parent))
+        except FileNotFoundError:
+            # A completed deployment may have cleaned the journal after globbing.
+            continue
+    return out
 
 
 def _stop(container):
@@ -154,7 +162,7 @@ def _stop(container):
         raise RuntimeError("Container did not stop; refusing to alter persistent data")
 
 
-def recover(journal, paths, lookup, restore_record, remote_verify, job):
+def recover(journal, paths, lookup, restore_record, remote_verify, job, verify_restored=None):
     """Idempotent recovery using the original container ID, never a mutable tag."""
     data = journal.data
     iid = data["instance_id"]
@@ -198,6 +206,8 @@ def recover(journal, paths, lookup, restore_record, remote_verify, job):
             if data["old_state"] == "paused":
                 old.pause()
     if data["phase"] == "snapshot_ready":
+        if data.get("prior_ready") and old is not None and verify_restored:
+            verify_restored(old, data.get("previous"), job)
         journal.save("local_restored")
         remote_verify(data.get("baseline", []), job, rollback=True)
     journal.cleanup()
@@ -207,13 +217,13 @@ def recover(journal, paths, lookup, restore_record, remote_verify, job):
 
 def deploy(*, journal_root, job, instance_id, previous, existing, paths,
            baseline, lookup, prepare, create, verify, commit_record,
-           restore_record, remote_verify):
+           restore_record, remote_verify, prior_ready=False, verify_restored=None):
     """Perform replacement, or restore old container, files, state and URLs."""
     if existing is not None:
         existing.reload()
     journal = DeploymentJournal.create(journal_root, job.id, instance_id, previous,
                                         existing.id if existing else None,
-                                        existing.status if existing else None, baseline)
+                                        existing.status if existing else None, baseline, prior_ready)
     try:
         if existing is not None:
             job.log("Stopping previous container before configuration snapshot")
@@ -229,13 +239,13 @@ def deploy(*, journal_root, job, instance_id, previous, existing, paths,
         journal.save("committed")
     except Exception as original:
         try:
-            recover(journal, paths, lookup, restore_record, remote_verify, job)
+            recover(journal, paths, lookup, restore_record, remote_verify, job, verify_restored=verify_restored)
         except Exception as rollback:
             job.log(f"ERROR: rollback incomplete ({type(rollback).__name__}); recovery journal retained")
             raise RuntimeError("Deployment failed and rollback requires recovery") from original
         raise
     try:
-        recover(journal, paths, lookup, restore_record, remote_verify, job)
+        recover(journal, paths, lookup, restore_record, remote_verify, job, verify_restored=verify_restored)
     except Exception as exc:
         job.log(f"WARNING: deployment committed; cleanup pending ({type(exc).__name__})")
     return candidate

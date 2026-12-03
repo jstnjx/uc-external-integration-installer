@@ -277,6 +277,7 @@ function applyDashboard(data, sequence=++dashboardSequence) {
   if((data.remote_health||[]).some(r=>r.reachable===false)) healthMessages.push('Some Remote registrations may be stale');
   const notice=$('dashboardCacheStatus');
   if(notice){notice.textContent=healthMessages.join(' · ');notice.hidden=!healthMessages.length;}
+  if(typeof renderDeploymentRecovery === 'function') renderDeploymentRecovery(data.deployment_recovery||[]);
   updateOverview();
   renderInstalled();
   if(TAB==='browse') renderBrowse();
