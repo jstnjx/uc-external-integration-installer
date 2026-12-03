@@ -3498,7 +3498,8 @@ def _collect_updates() -> dict[str, Any]:
     for integration_id, rec in load_state()["integrations"].items():
         try:
             entry = versions.get(rec.get("integration_id", integration_id), {})
-            out[integration_id] = compute_update(rec, entry.get("versions", []))
+            out[integration_id] = {**compute_update(rec, entry.get("versions", [])),
+                                   "policy_mode":update_policy(rec).get("mode")}
         except Exception:  # noqa: BLE001
             out[integration_id] = {"update_available": False, "latest_version": None,
                                    "installed_version": rec.get("version")}
@@ -3672,7 +3673,7 @@ def _refresh_stats() -> None:
         for iid, rec in load_state()["integrations"].items():
             c = _container_for(iid)
             if c is None:
-                data[iid] = {"status": "missing"}
+                data[iid] = {"status": "missing", "record_updated_at":rec.get("updated_at")}
                 continue
             state = c.attrs.get("State", {}) or {}
             docker_health = (state.get("Health") or {}).get("Status")
@@ -3681,6 +3682,7 @@ def _refresh_stats() -> None:
                 "health": docker_health,
                 "started_at": state.get("StartedAt"),
                 "restart_count": c.attrs.get("RestartCount", 0),
+                "record_updated_at": rec.get("updated_at"),
             }
             if c.status == "running":
                 running.append((iid, c, rec.get("port"), docker_health))
@@ -3716,7 +3718,9 @@ def _refresh_stats() -> None:
 
 @app.get("/api/stats", dependencies=[Depends(require_token)])
 def api_stats() -> dict[str, Any]:
-    return _stats_cache["data"]
+    records = load_state()["integrations"]
+    return {iid:stat for iid,stat in _stats_cache["data"].items()
+            if iid in records and stat.get("record_updated_at")==records[iid].get("updated_at")}
 
 
 
@@ -4868,15 +4872,18 @@ def _request_snapshots(*names):
 def _cached_registry_seed():
     try:
         if REGISTRY_CACHE.exists():
-            return _registry_view(json.loads(REGISTRY_CACHE.read_text()))
+            return {**_registry_view(json.loads(REGISTRY_CACHE.read_text())), "stale": True}
     except Exception:
         pass
     return {"integrations": [], "categories": [], "developers": {}, "stale": True}
 
 
 def _collect_registry_snapshot():
+    source = registry_url_val()
     result = _collect_registry(refresh=True)
-    return {**result, "source": registry_url_val()}
+    if source != registry_url_val():
+        raise RuntimeError("Registry source changed during refresh")
+    return {**result, "source": source}
 
 
 def _collect_runtime_snapshot():
@@ -4981,7 +4988,8 @@ def api_installed():
 def api_updates():
     data = _snapshot_value("updates", {})
     return {iid:row for iid,rec in load_state()["integrations"].items()
-            if (row:=data.get(iid)) and row.get("installed_version")== (rec.get("version") or "latest")}
+            if (row:=data.get(iid)) and row.get("installed_version")== (rec.get("version") or "latest")
+            and row.get("policy_mode")==update_policy(rec).get("mode")}
 
 
 @app.get("/api/registrations", dependencies=[Depends(require_token)])
@@ -5002,6 +5010,15 @@ def api_remotes_drivers(rid: str):
 @app.get("/api/integrations/{integration_id}/versions", dependencies=[Depends(require_token)])
 def api_versions(integration_id: str):
     data = _snapshot_value("versions", {}).get(integration_id)
+    if data is None:
+        # Registry data is already cached locally, including releases. Read it
+        # directly while the fallback collector works on other integrations.
+        raw = _registry_cache or {}
+        entry = next((e for e in raw.get("integrations",[]) if e.get("id")==integration_id),None)
+        if entry:
+            rows = registry_versions(entry)
+            if rows or (raw.get("versions_complete") is True and isinstance(entry.get("versions"),dict)):
+                data = {"versions":rows,"repository":entry.get("repository")}
     if data is None:
         # Keep the select responsive; a first lookup for an uncached custom
         # integration is populated by the worker, not by the HTTP request.
@@ -5072,10 +5089,49 @@ def api_dashboard():
             "cache":{name:slot.read()[1] for name,slot in _snapshots.items()}}
 
 
+_runtime_cache_dir = DATA_DIR / "dashboard-cache"
+_persisted_at = {}
+
+
+def _restore_local_snapshot(name):
+    try:
+        path = _runtime_cache_dir / (name + ".json")
+        if time.time() - path.stat().st_mtime > 86400:
+            return {}
+        value = json.loads(path.read_text())
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _persist_local_snapshot(name):
+    now = time.monotonic()
+    if now - _persisted_at.get(name, -1000) < 30:
+        return
+    value, _ = _snapshots[name].read()
+    _runtime_cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(_runtime_cache_dir, 0o700)
+    path = _runtime_cache_dir / (name + ".json")
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(value, stream, separators=(",", ":"))
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+    _persisted_at[name] = now
+
+
 def _start_snapshot_workers():
+    runtime = _restore_local_snapshot("runtime")
+    stats = _restore_local_snapshot("stats")
+    # Persist runtime measurements only, not credentials, raw driver lists or
+    # installed environment variables. Registry already has its own disk cache.
+    _stats_cache["data"] = stats
     _snapshots.update({
-        "runtime":Snapshot(_collect_runtime_snapshot,3,{}),
-        "stats":Snapshot(_collect_stats_snapshot,5,{}),
+        "runtime":Snapshot(_collect_runtime_snapshot,3,runtime,
+                           lambda:_persist_local_snapshot("runtime"),restored=bool(runtime)),
+        "stats":Snapshot(_collect_stats_snapshot,5,stats,
+                         lambda:_persist_local_snapshot("stats"),restored=bool(stats)),
         "remotes":Snapshot(_collect_remote_snapshot,15,{}),
         "registry":Snapshot(_collect_registry_snapshot,300,_cached_registry_seed(),
                             lambda:_request_snapshots("versions","health")),

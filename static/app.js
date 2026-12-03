@@ -256,7 +256,8 @@ function applyDashboard(data, sequence=++dashboardSequence) {
     REMOTE_TELEMETRY[r.id]={ok:r.reachable,last:new Date(),latency:r.latency_ms,drivers:r.drivers,error:r.error};
   }
   const healthMessages=[];
-  if(!backendCache.runtime?.updated_at) healthMessages.push('Collecting container status');
+  if(backendCache.runtime?.restored) healthMessages.push('Showing cached container status · verifying');
+  else if(!backendCache.runtime?.updated_at) healthMessages.push('Collecting container status');
   else if(backendCache.runtime?.error) healthMessages.push('Container status may be stale');
   if(REGISTRY.stale) healthMessages.push('Registry data is cached or unavailable');
   if((data.remote_health||[]).some(r=>r.reachable===false)) healthMessages.push('Some Remote registrations may be stale');

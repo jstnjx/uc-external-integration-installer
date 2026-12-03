@@ -4,7 +4,7 @@ import time
 
 
 class Snapshot:
-    def __init__(self, collector, interval, initial=None, on_publish=None):
+    def __init__(self, collector, interval, initial=None, on_publish=None, restored=False):
         self.collector = collector
         self.interval = interval
         self.on_publish = on_publish
@@ -16,11 +16,12 @@ class Snapshot:
         self._requested = 0
         self._completed = 0
         self._running = False
+        self._restored = restored
 
     def read(self):
         with self._lock:
             return self._value, {
-                "updated_at": self._updated, "error": self._error,
+                "updated_at": self._updated, "error": self._error, "restored": self._restored,
                 "refreshing": self._running or self._requested > self._completed,
                 "requested": self._requested, "completed": self._completed,
             }
@@ -45,6 +46,7 @@ class Snapshot:
                 self._value = value
                 self._updated = time.time()
                 self._error = None
+                self._restored = False
             published = True
         except Exception as exc:
             with self._lock:
@@ -56,7 +58,12 @@ class Snapshot:
                 if self._requested > self._completed:
                     self._event.set()
         if published and self.on_publish:
-            self.on_publish()
+            try:
+                self.on_publish()
+            except Exception:
+                # A nonessential persistence/notification callback must not kill
+                # the refresh worker.
+                pass
 
     def start(self):
         def loop():
