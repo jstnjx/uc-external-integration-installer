@@ -8,9 +8,9 @@
   document.body.appendChild(dialog);
   const el = id => document.getElementById('integrationSetup'+id);
   const remote = el('Remote'), form = el('Form'), next = el('Next'), abort = el('Abort'), close = el('Close');
-  let instance, session, metadata, timer, generation=0, busy=false, action=null, signature='', leaseAt=0, pollErrors=0;
+  let instance, session, metadata, timer, generation=0, busy=false, action=null, signature='', leaseAt=0, pollErrors=0, pollInFlight=false;
   const text = value => typeof value==='string'?value:String(value?.en ?? Object.values(value||{})[0] ?? '');
-  const active = s => !!s && !['OK','ERROR'].includes(s.state);
+  const active = s => !!s && ['NEW','SETUP','WAIT_USER_ACTION'].includes(s.state);
   const path = () => '/api/remotes/'+encodeURIComponent(remote.value)+'/instances/'+encodeURIComponent(instance.id)+'/setup';
   function status(message){el('Status').textContent=message;}
   function error(message=''){const e=el('Error');e.textContent=message;e.hidden=!message;}
@@ -95,8 +95,8 @@
   }
   async function poll(){
     if(!dialog.open||!active(session))return;
-    if(busy){schedule();return;}
-    const g=generation;
+    if(busy||pollInFlight){schedule();return;}
+    const g=generation;pollInFlight=true;
     try{
       const lease=Number(session.keepalive_timeout_sec)||0;
       const renew=lease>0&&Date.now()-leaseAt>=Math.max(250,lease*1000/4);
@@ -108,13 +108,13 @@
       if(g!==generation||!dialog.open||busy)return;
       if(e.status===404){session=null;abort.hidden=true;resetForm();remote.disabled=false;status('Setup session is no longer available. Its final result could not be verified.');button('Reload setup',loadMetadata);}
       else {pollErrors++;error('Could not read setup status: '+e.message);if(pollErrors>=3)status('Waiting for the Remote connection…');schedule();}
-    }
+    }finally{pollInFlight=false;}
   }
   async function send(method,body){
     if(busy)return;
     const g=++generation;clearTimeout(timer);lock(true);error('');
     try{
-      const data=await api(path(),{method,body:JSON.stringify(body),timeout:35000});
+      const data=await api(path(),{method,body:JSON.stringify(body),timeout:60000});
       if(g!==generation||!dialog.open)return;
       leaseAt=Date.now();apply(data,true);
     }catch(e){
@@ -140,7 +140,7 @@
     if(busy)return;
     const g=++generation;clearTimeout(timer);session=null;metadata=null;abort.hidden=true;resetForm();error('');status('Loading driver settings…');lock(true);
     try{
-      metadata=await api(path(),{timeout:35000});
+      metadata=await api(path(),{timeout:60000});
       if(g!==generation||!dialog.open)return;
       if(active(metadata.session)){
         status('A setup session is already running on this Remote.');
@@ -155,7 +155,7 @@
   abort.addEventListener('click',async()=>{
     if(busy||!active(session))return;
     const g=++generation;clearTimeout(timer);lock(true);
-    try{await api(path(),{method:'DELETE',timeout:35000});if(g!==generation)return;session=null;abort.hidden=true;resetForm();error('');status('Setup abort requested.');button('Reload setup',loadMetadata);}
+    try{await api(path(),{method:'DELETE',timeout:60000});if(g!==generation)return;session=null;abort.hidden=true;resetForm();error('');status('Setup abort requested.');button('Reload setup',loadMetadata);}
     catch(e){if(g===generation)error(e.message);}
     finally{if(g===generation){lock(false);schedule();}}
   });
@@ -163,14 +163,14 @@
   dialog.addEventListener('cancel',e=>{e.preventDefault();if(!busy)dialog.close();});
   dialog.addEventListener('close',()=>{generation++;clearTimeout(timer);form.replaceChildren();session=null;metadata=null;instance=null;busy=false;action=null;});
   document.addEventListener('visibilitychange',()=>{if(!document.hidden&&dialog.open&&active(session)&&!busy){clearTimeout(timer);leaseAt=0;poll();}});
-  window.openIntegrationSetup=id=>{
+  window.openIntegrationSetup=(id,remoteId)=>{
     if(dialog.open)return;
     instance=INSTALLED.find(i=>i.id===id);if(!instance)return;
     const remotes=REMOTES.remotes||[];if(!remotes.length){toast('Add and register a Remote first','bad');return;}
     el('Name').textContent=instance.label||instance.name||id;
     remote.replaceChildren(...remotes.map(r=>new Option(r.name||r.host||r.id,r.id)));
     const registered=(REGS[id]||[]).find(r=>remotes.some(x=>x.id===r.remote_id));
-    remote.value=registered?.remote_id||REMOTES.active||remotes[0].id;
+    remote.value=remoteId||registered?.remote_id||REMOTES.active||remotes[0].id;
     if(!remote.value)remote.value=remotes[0].id;
     dialog.showModal();loadMetadata();
   };
