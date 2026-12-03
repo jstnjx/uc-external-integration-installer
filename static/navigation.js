@@ -10,8 +10,20 @@
   window.addEventListener('hashchange',renderBreadcrumbs); renderBreadcrumbs();
 
   const originalApi=window.api;
-  window.api=async function(path,opts){ try{ const out=await originalApi(path,opts); if(s.connection!=='online'){s.connection='online';banner.classList.remove('show');toast('Connection restored','ok');} return out; }catch(e){ if(e.message!=='Unauthorized' && /fetch|network|failed|HTTP 5/i.test(e.message)){s.connection='offline';banner.classList.add('show');} throw e; } };
-  setInterval(async()=>{if(s.connection==='offline'){try{await fetch('/api/health',{cache:'no-store'});s.connection='online';banner.classList.remove('show');toast('Connection restored','ok');}catch(e){}}},3000);
+  function setOnline(){ if(s.connection==='online')return; s.connection='online';banner.classList.remove('show');toast('Connection restored','ok'); }
+  function setOffline(){ s.connection='offline';banner.classList.add('show'); }
+  window.api=async function(path,opts){
+    try { const out=await originalApi(path,opts);setOnline();return out; }
+    catch(e){ if(e.transport===true)setOffline();else if(Number.isInteger(e.status))setOnline();throw e; }
+  };
+  let probing=false;
+  setInterval(async()=>{
+    if(s.connection!=='offline'||probing)return;
+    probing=true;
+    const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),5000);
+    try { const res=await fetch('/api/health',{cache:'no-store',headers:headers(),signal:ctrl.signal});if(res.ok)setOnline(); }
+    catch(e){} finally{clearTimeout(timer);probing=false;}
+  },3000);
 
   let chord=''; let chordTimer;
   document.addEventListener('keydown',e=>{
