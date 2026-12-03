@@ -457,7 +457,7 @@ def save_state(state: dict[str, Any]) -> None:
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=2))
     tmp.replace(STATE_FILE)
-    _request_snapshots("runtime", "stats", "updates")
+    _request_snapshots("runtime", "stats", "versions", "updates")
 
 
 def record_integration(record: dict[str, Any]) -> None:
@@ -1160,10 +1160,11 @@ def update_policy(rec: dict[str, Any]) -> dict[str, Any]:
                                         "delay_days": 0, "maintenance_window": ""}
 
 
-def compute_update(rec: dict[str, Any]) -> dict[str, Any]:
+def compute_update(rec: dict[str, Any], versions=None) -> dict[str, Any]:
     installed = rec.get("version") or "latest"
     policy = update_policy(rec)
-    versions = repo_versions(rec.get("repository") or "")
+    if versions is None:
+        versions = repo_versions(rec.get("repository") or "")
     candidates = [v for v in versions if policy.get("mode") == "prerelease" or not v.get("prerelease")]
     latest = max(candidates, key=lambda v: _vkey(v["tag"]), default=None)
     tag = latest["tag"] if latest else None
@@ -3001,9 +3002,10 @@ app = FastAPI(title="UC External Integration Installer", version=APP_VERSION)
 def _collect_health() -> dict[str, Any]:
     reg_ok, version, count = True, None, 0
     try:
-        data = fetch_registry()
+        data = api_registry()
         version = data.get("version")
         count = len(data.get("integrations", []))
+        reg_ok = bool(data["cache"]["updated_at"]) and not data.get("stale")
     except Exception:
         reg_ok = False
     return {
@@ -3492,9 +3494,11 @@ def _collect_versions(integration_id: str) -> dict[str, Any]:
 
 def _collect_updates() -> dict[str, Any]:
     out: dict[str, Any] = {}
+    versions = _snapshot_value("versions", {})
     for integration_id, rec in load_state()["integrations"].items():
         try:
-            out[integration_id] = compute_update(rec)
+            entry = versions.get(rec.get("integration_id", integration_id), {})
+            out[integration_id] = compute_update(rec, entry.get("versions", []))
         except Exception:  # noqa: BLE001
             out[integration_id] = {"update_available": False, "latest_version": None,
                                    "installed_version": rec.get("version")}
@@ -4185,7 +4189,7 @@ def _process_memory() -> int | None:
 
 def _managed_docker_health() -> dict[str, Any]:
     records = load_state().get("integrations", {})
-    cached = api_stats() if docker_available() else {}
+    cached = api_stats()
     containers: list[dict[str, Any]] = []
     totals = {"cpu_pct": 0.0, "mem_used": 0, "mem_limit": 0, "pids": 0, "restarts": 0}
     states: dict[str, int] = {}
@@ -4249,8 +4253,9 @@ def _collect_health_overview() -> dict[str, Any]:
     registry_ok = True
     registry_version = None
     try:
-        registry = fetch_registry()
+        registry = api_registry()
         registry_version = registry.get("version")
+        registry_ok = bool(registry["cache"]["updated_at"]) and not registry.get("stale")
     except Exception:
         registry_ok = False
     docker = _managed_docker_health()
@@ -4889,6 +4894,11 @@ def _collect_version_snapshot():
     # Only installed/custom or explicitly requested missing repositories use
     # GitHub fallback; do not query hundreds of repos on startup.
     registry = _registry_cache or {}
+    if not registry:
+        try:
+            registry = json.loads(REGISTRY_CACHE.read_text())
+        except Exception:
+            pass
     entries = {e["id"]: e for e in registry.get("integrations", []) if e.get("id")}
     state = load_state()["integrations"]
     for rec in state.values():
@@ -4901,10 +4911,13 @@ def _collect_version_snapshot():
     installed = {rec.get("integration_id", rec["id"]) for rec in state.values()}
     for iid, entry in entries.items():
         rows = registry_versions(entry)
-        if rows or registry.get("versions_complete") is True and iid not in installed:
+        if rows or (registry.get("versions_complete") is True and isinstance(entry.get("versions"), dict)):
             result[iid] = {"versions": rows, "repository":entry.get("repository")}
         elif iid in installed or iid in requested:
             rows = repo_versions(entry.get("repository") or "")
+            old = (previous or {}).get(iid, {})
+            if not rows and old.get("repository") == entry.get("repository"):
+                rows = old.get("versions", [])
             result[iid] = {"versions": rows, "repository":entry.get("repository")}
         elif iid in (previous or {}):
             old = previous[iid]
@@ -4993,8 +5006,9 @@ def api_versions(integration_id: str):
         # Keep the select responsive; a first lookup for an uncached custom
         # integration is populated by the worker, not by the HTTP request.
         with _version_requests_lock:
+            new_request = integration_id not in _version_requests
             _version_requests.add(integration_id)
-        if not _cached_meta("versions")["refreshing"]:
+        if new_request or not _cached_meta("versions")["refreshing"]:
             _snapshots["versions"].request()
     rec = next((r for r in load_state()["integrations"].values()
                 if r.get("integration_id",r["id"])==integration_id),None)
@@ -5039,6 +5053,13 @@ def api_diagnostics():
     return {**data,"cache":_cached_meta("diagnostics")}
 
 
+@app.post("/api/dashboard/refresh", dependencies=[Depends(require_token)])
+def api_dashboard_refresh(domain: str = "runtime"):
+    if domain not in ("runtime", "stats", "remotes", "registry", "versions", "updates", "self_update", "builds", "overview", "diagnostics"):
+        raise HTTPException(400,"Unknown refresh domain")
+    return {"ticket":_snapshots[domain].request()}
+
+
 @app.get("/api/dashboard", dependencies=[Depends(require_token)])
 def api_dashboard():
     # One coherent response assembled from local state and published snapshots.
@@ -5057,8 +5078,8 @@ def _start_snapshot_workers():
         "stats":Snapshot(_collect_stats_snapshot,5,{}),
         "remotes":Snapshot(_collect_remote_snapshot,15,{}),
         "registry":Snapshot(_collect_registry_snapshot,300,_cached_registry_seed(),
-                            lambda:_request_snapshots("versions","updates","health")),
-        "versions":Snapshot(_collect_version_snapshot,300,{}),
+                            lambda:_request_snapshots("versions","health")),
+        "versions":Snapshot(_collect_version_snapshot,300,{},lambda:_request_snapshots("updates")),
         "updates":Snapshot(_collect_updates,60,{}),
         "health":Snapshot(_collect_health,15,{}),
         "self_update":Snapshot(_collect_update_status,120,{}),

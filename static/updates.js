@@ -52,7 +52,7 @@
     }
     const available = candidates();
     const unknown = INSTALLED.filter(it => !UPDATES[it.id]?.latest_version && !UPDATES[it.id]?.update_available).length;
-    const checking = refreshing || !!updatesRequest;
+    const checking = refreshing || !!updatesRequest || (!updatesCheckedAt && !!backendCache.updates?.refreshing);
     const warning = refreshError || updatesError || (REGISTRY.stale ? 'Registry data may be stale. Refresh before installing updates.' : '');
     const checked = updatesCheckedAt ? 'Last checked: '+new Date(updatesCheckedAt).toLocaleString() : 'Update versions have not been checked yet.';
     status.textContent = checking ? 'Checking for integration updates…' : (warning ? warning+' · '+checked : checked+(unknown?' · '+unknown+' instance'+(unknown===1?'':'s')+' without release information':''));

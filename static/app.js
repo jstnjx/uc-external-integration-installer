@@ -112,31 +112,69 @@ function saveToken() {
 }
 
 // ---- health / status ----
-async function loadHealth() {
-  try {
-    const h = await (await fetch('/api/health')).json();
-    $('ledDocker').className = 'led ' + (h.docker ? 'on' : 'err');
-    $('ledReg').className = 'led ' + (h.registry_ok ? 'on' : 'err');
+function applyHealth(h) {
+    $('ledDocker').className = 'led ' + (h.docker == null ? 'warn' : h.docker ? 'on' : 'err');
+    $('ledReg').className = 'led ' + (h.registry_ok == null ? 'warn' : h.registry_ok ? 'on' : 'err');
     const rc = h.registry_commit ? (' · ' + h.registry_commit) : '';
-    $('regInfo').textContent = h.registry_ok ? ('registry v' + (h.registry_version || '?') + rc) : 'registry down';
+    $('regInfo').textContent = h.registry_ok ? ('registry v' + (h.registry_version || '?') + rc) : (h.registry_ok == null || !h.cache?.updated_at ? 'registry checking…' : 'registry unavailable');
     if (h.token_required) { $('lockStat').style.display = 'flex'; if (!token()) $('lockbar').classList.add('show'); }
 
     if ($('archiveBtn')) $('archiveBtn').style.display = h.archive_supported ? '' : 'none';
+
+}
+async function loadHealth() {
+  try {
+    const h = await (await fetch('/api/health')).json();
+    applyHealth(h);
     return h;
   } catch (e) { return {}; }
 }
 
 // ---- browse ----
-async function loadRegistry(refresh) {
-  REGISTRY = await api('/api/registry' + (refresh ? '?refresh=true' : ''));
-  const sel = $('catFilter');
-  sel.innerHTML = '<option value="">All categories</option>';
-  (REGISTRY.categories || []).forEach(c => {
-    const o = document.createElement('option'); o.value = c.id; o.textContent = c.name; sel.appendChild(o);
-  });
+let backendCache = {};
+function applyRegistry(data) {
+  const prior = REGISTRY;
+  REGISTRY = data || {integrations:[],categories:[]};
+  const sel = $('catFilter'), old = sel.value;
+  const before = JSON.stringify(prior.categories || []);
+  if (before !== JSON.stringify(REGISTRY.categories || []) || !sel.options.length) {
+    sel.innerHTML = '<option value="">All categories</option>';
+    (REGISTRY.categories || []).forEach(c => {
+      const o = document.createElement('option'); o.value = c.id; o.textContent = c.name; sel.appendChild(o);
+    });
+    if ([...sel.options].some(o=>o.value===old)) sel.value=old;
+  }
   $('browseCount').textContent = REGISTRY.integrations.length;
-  renderBrowse();
+  if (TAB === 'browse') renderBrowse();
 }
+const waitMs = ms => new Promise(resolve=>setTimeout(resolve,ms));
+async function waitBackendRefresh(domain, ticket, timeout = 120000) {
+  const deadline=Date.now()+timeout;
+  do {
+    const data=await api('/api/dashboard');
+    applyDashboard(data);
+    const meta=data.cache?.[domain];
+    if(meta && meta.completed>=ticket) {
+      if(meta.error) throw Error(domain+' refresh failed: '+meta.error+' (last-known data retained)');
+      return data;
+    }
+    await waitMs(1000);
+  } while(Date.now()<deadline);
+  throw Error(domain+' refresh is still running in the backend');
+}
+async function requestBackendRefresh(domain, timeout) {
+  const {ticket}=await api('/api/dashboard/refresh?domain='+encodeURIComponent(domain),{method:'POST'});
+  return waitBackendRefresh(domain,ticket,timeout);
+}
+async function loadRegistry(refresh) {
+  if (refresh) {
+    // Refresh all release metadata before reporting the check as completed.
+    await requestBackendRefresh('registry');
+    await requestBackendRefresh('versions');
+    await requestBackendRefresh('updates');
+  } else applyRegistry(await api('/api/registry'));
+}
+
 async function refreshRegistry() { try { await loadRegistry(true); await loadInstalled(); await loadUpdates(); toast('Registry updated', 'ok'); } catch(e) { toast('Registry refresh failed: '+e.message,'bad'); } }
 
 function installedIds() { return new Set(INSTALLED.map(i => i.id)); }
@@ -194,44 +232,62 @@ let updatesRequest = null;
 let updatesCheckedAt = 0;
 let updatesLastAttempt = 0;
 let updatesError = '';
+let dashboardRequest = null;
+let dashboardSequence = 0;
+let dashboardApplied = 0;
+
+function applyDashboard(data, sequence=++dashboardSequence) {
+  if (sequence<dashboardApplied) return;
+  dashboardApplied=sequence;
+  backendCache=data.cache||{};
+  INSTALLED=data.installed||[];
+  REGS=data.registrations||{};
+  STATS=data.stats||{};
+  UPDATES=data.updates||{};
+  REMOTES=data.remotes||{remotes:[]};
+  UPD=data.installer_update||null;
+  updatesCheckedAt=(backendCache.updates?.updated_at||0)*1000;
+  updatesError=backendCache.updates?.error?'Backend update refresh failed: '+backendCache.updates.error:'';
+  if($('installedCount')) $('installedCount').textContent=INSTALLED.length;
+  if(data.health) applyHealth(data.health);
+  if(data.registry) applyRegistry(data.registry);
+  if(UPD) renderUpdIndicator();
+  for(const r of data.remote_health||[]){
+    REMOTE_TELEMETRY[r.id]={ok:r.reachable,last:new Date(),latency:r.latency_ms,drivers:r.drivers,error:r.error};
+  }
+  const healthMessages=[];
+  if(!backendCache.runtime?.updated_at) healthMessages.push('Collecting container status');
+  else if(backendCache.runtime?.error) healthMessages.push('Container status may be stale');
+  if(REGISTRY.stale) healthMessages.push('Registry data is cached or unavailable');
+  if((data.remote_health||[]).some(r=>r.reachable===false)) healthMessages.push('Some Remote registrations may be stale');
+  const notice=$('dashboardCacheStatus');
+  if(notice){notice.textContent=healthMessages.join(' · ');notice.hidden=!healthMessages.length;}
+  updateOverview();
+  renderInstalled();
+  if(TAB==='browse') renderBrowse();
+}
 async function loadUpdates() {
-  if (updatesRequest) return updatesRequest;
-  updatesError = '';
-  updatesLastAttempt = Date.now();
-  updatesRequest = (async () => {
-    try {
-      UPDATES = await api('/api/updates', {timeout: 60000}) || {};
-      updatesCheckedAt = Date.now();
-      return true;
-    } catch (e) {
-      updatesError = e.message || 'Update check failed';
-      return false;
-    } finally {
-      updatesRequest = null;
-      updateOverview();
-      renderInstalled();
-    }
-  })();
-  if (typeof renderUpdates === 'function') renderUpdates();
-  return updatesRequest;
+  return refreshInstalledData(true);
 }
 async function loadRegistrations() {
-  try { REGS = await api('/api/registrations'); updateOverview(); renderInstalled(); } catch (e) {}
+  return refreshInstalledData(false);
 }
 async function refreshInstalledData(includeUpdates = false) {
-  try {
-    const requests = [api('/api/installed'), api('/api/registrations'), api('/api/stats')];
-    if (includeUpdates) requests.push(loadUpdates());
-    const results = await Promise.all(requests);
-    INSTALLED = results[0] || [];
-    REGS = results[1] || {};
-    STATS = results[2] || {};
-     if ($('installedCount')) $('installedCount').textContent = INSTALLED.length;
-    updateOverview();
-    renderInstalled();
-    if (TAB === 'browse') renderBrowse();
-  } catch (e) {}
+  if(dashboardRequest)return dashboardRequest;
+  const sequence=++dashboardSequence;
+  dashboardRequest=(async()=>{
+    try {
+      applyDashboard(await api('/api/dashboard'),sequence);
+      return true;
+    } catch (e) {
+      const notice=$('dashboardCacheStatus');
+      if(notice){notice.hidden=false;notice.textContent='Dashboard connection unavailable; displaying last-known data.';}
+      return false;
+    } finally {dashboardRequest=null;}
+  })();
+  return dashboardRequest;
 }
+
 function statusLed(s) {
   if (s === 'running') return '<span class="led on running-pulse"></span>';
   if (s === 'restarting') return '<span class="led warn"></span>';
@@ -498,6 +554,7 @@ async function loadVersionOptions(integrationId, selected) {
   const sel = $('cfgVersion');
   const wanted = selected || 'latest';
   sel.innerHTML = '<option value="">Loading…</option>';
+  if($('cfgVersionsStatus'))$('cfgVersionsStatus').textContent='';
   sel.disabled = true;
   const option = (tag, label = tag) => {
     const o = document.createElement('option');
@@ -528,8 +585,26 @@ async function loadVersionOptions(integrationId, selected) {
     sel.value = wanted;
   };
   try {
-    const data = await api('/api/integrations/' + encodeURIComponent(integrationId) + '/versions');
-    if (request === versionOptionsRequest) render(data.versions || []);
+    const path='/api/integrations/' + encodeURIComponent(integrationId) + '/versions';
+    let data=await api(path);
+    if(request!==versionOptionsRequest)return;
+    render(data.versions||[]);
+    sel.disabled=false;
+    const hint=$('cfgVersionsStatus');
+    if(hint)hint.textContent=data.pending?'Additional versions are being collected in the backend…':'';
+    for(let i=0;data.pending&&i<30;i++){
+      await waitMs(1000);
+      if(request!==versionOptionsRequest||cfgIntegration!==integrationId||!$('cfgBack').classList.contains('show'))return;
+      data=await api(path);
+      if(request!==versionOptionsRequest)return;
+      if(!data.pending){
+        const choice=sel.value;
+        render(data.versions||[]);
+        if([...sel.options].some(o=>o.value===choice))sel.value=choice;
+        if(hint)hint.textContent='';
+      }
+    }
+    if(data.pending&&hint)hint.textContent='Version collection is still running. Reopen this picker to see new versions.';
   } catch (e) {
     if (request === versionOptionsRequest) render([]);
   } finally {
@@ -851,7 +926,8 @@ function renderUpdIndicator() {
 }
 async function checkUpdate() {
   $('updInfo').textContent = 'checking…';
-  await loadUpdateStatus();
+  try { await requestBackendRefresh('self_update',60000); }
+  catch(e) { toast(e.message,'bad'); }
   populateUpdate();
   if (!UPD || UPD.error || UPD.warning) toast(UPD?.error || UPD?.warning || 'Update status unavailable', 'bad');
   else toast(UPD.update_available ? 'Update available' : 'Up to date', 'ok');
@@ -1607,17 +1683,14 @@ async function init() {
   const h = await loadHealth();
   if (h.token_required && !token()) return;   // wait for unlock
   if (h.setup_complete === false) { openSetup(); return; }  // first-run wizard
-  try { await loadRegistry(false); } catch (e) {}
   await refreshInstalledData(true);
-  loadUpdateStatus();
-  loadRemotes();
   if (installedTimer) clearInterval(installedTimer);
   installedTimer = setInterval(() => {
     if (!document.querySelector('.workspace-panel.show') && !document.querySelector('.menu.show')) {
       refreshInstalledData(false);
-      if (TAB === 'updates' && !updatesRequest && Date.now() - Math.max(updatesCheckedAt, updatesLastAttempt) >= 60000) loadUpdates();
+      // Every read returns the backend's latest independently refreshed data.
     }
-  }, 6000);
+  }, 3000);
 }
 
 // ---- management enhancement layer ----

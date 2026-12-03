@@ -70,6 +70,7 @@
 </div>
 <div class="workspace-hint" id="workspaceHint">Operate containers, versions, registration, and runtime health.</div>
 </div>
+<p class="hint" id="dashboardCacheStatus" role="status" hidden></p>
 <section id="browse" style="display:none">
 <div class="section-head">
 <div><h3>Integration catalog</h3><p>Install supported integrations or create additional instances.</p></div>
@@ -122,6 +123,7 @@
 <div class="field" id="cfgVersionField">
 <label>Version</label>
 <select class="mono" id="cfgVersion" style="width:100%"></select>
+<div class="hint" id="cfgVersionsStatus" role="status"></div>
 <div class="hint">Choose a release. "latest" uses the newest available build whenever the integration is installed or rebuilt; selecting a tag keeps that exact version.</div>
 </div>
 <div class="field" id="cfgPortField">
@@ -472,11 +474,11 @@
 <button class="back-to-top" id="backToTop" type="button" aria-label="Back to top" title="Back to top" onclick="scrollToTop()"><span class="material-symbols-outlined" aria-hidden="true">arrow_upward</span></button>
 <div id="toasts"></div>
 <script src="/static/api.js?v=5.9.3-registry-preview"></script>
-<script src="/static/app.js?v=5.9.5-registry-preview"></script>
+<script src="/static/app.js?v=5.9.6-registry-preview"></script>
 <script src="/static/navigation.js?v=5.9.4-registry-preview"></script>
 <script src="/static/dialogs.js?v=5.9.3-registry-preview"></script>
 <script src="/static/logs.js?v=5.9.3-registry-preview"></script>
-<script src="/static/installed.js?v=5.9.3-registry-preview"></script>
+<script src="/static/installed.js?v=5.9.6-registry-preview"></script>
 <script src="/static/remotes.js?v=5.9.3-registry-preview"></script>
 <script src="/static/settings.js?v=5.9.3-registry-preview"></script>
 <script src="/static/operations.js?v=5.9.3-registry-preview"></script>
@@ -484,6 +486,6 @@
 <script src="/static/health.js?v=5.9.3-registry-preview"></script>
 <link rel="stylesheet" href="/static/registry-preview.css?v=2">
 <script src="/static/registry-preview.js?v=2"></script>
-<script src="/static/updates.js?v=1"></script>
+<script src="/static/updates.js?v=2"></script>
 </body>
 </html>
