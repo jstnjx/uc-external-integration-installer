@@ -1168,6 +1168,15 @@ def update_policy(rec: dict[str, Any]) -> dict[str, Any]:
                                         "delay_days": 0, "maintenance_window": ""}
 
 
+def version_selection(rec: dict[str, Any]) -> str:
+    """Distinguish a user's selection from the resolved installed release."""
+    mode = rec.get("version_selection")
+    if mode in ("latest", "pinned", "unknown"):
+        return mode
+    # Old records do not distinguish explicitly selected tags from Latest.
+    return "latest" if rec.get("version") == "latest" else "unknown"
+
+
 def compute_update(rec: dict[str, Any], versions=None) -> dict[str, Any]:
     installed = rec.get("version") or "latest"
     policy = update_policy(rec)
@@ -2387,6 +2396,7 @@ def _run_container(
     entry: dict[str, Any], instance_id: str, ordinal: int, image: str, source: str,
     port: int, extra_env: dict[str, str], entrypoint: str | None, job: Job,
     version: str = "latest", stack: str | None = None, platform: str | None = None,
+    selection: str | None = None,
 ):
     integration_id = entry["id"]
     cfg = CONFIG_DIR / instance_id
@@ -2499,6 +2509,7 @@ def _run_container(
         "env": extra_env or {},
         "entrypoint": entrypoint or "",
         "version": version or "latest",
+        "version_selection": selection or (version_selection(prev) if prev else ("latest" if version == "latest" else "pinned")),
         "stack": stack if stack is not None else prev.get("stack"),
         "official": bool(entry.get("official") or external_runtime_profile(entry).get("patch_driver_metadata")),
         "auto_update": prev.get("auto_update", False),
@@ -2515,13 +2526,14 @@ def _run_container(
 
 def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
                extra_env: dict[str, str], job: Job, version: str = "latest",
-               reuse: bool = False):
+               reuse: bool = False, selection: str | None = None):
     try:
         if _install_lock.locked():
             job.log("Another install is in progress — queued, waiting ...")
         with _install_lock:
             job.stage(10, "Resolving version")
             version = version or "latest"
+            selection = selection or ("latest" if version == "latest" else "pinned")
             if version == "latest":
                 releases = [v for v in repo_versions(entry.get("repository") or "") if not v.get("prerelease")]
                 if releases:
@@ -2545,7 +2557,7 @@ def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
                             f"({sib.get('source')})")
                     _run_container(entry, instance_id, ordinal, sib["image"], sib.get("source", "image"),
                                    port, extra_env, sib.get("entrypoint") or None, job, version,
-                                   sib.get("stack"))
+                                   sib.get("stack"), selection=selection)
                     job.finish("success")
                     return
 
@@ -2570,7 +2582,7 @@ def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
             driver_id = instance_driver_id(base_driver, ordinal)
             label = instance_label(entry.get("name", entry["id"]), ordinal)
             _run_container(entry, instance_id, ordinal, image, source, port,
-                           extra_env, entrypoint, job, version, stack)
+                           extra_env, entrypoint, job, version, stack, selection=selection)
         job.finish("success")
     except Exception as exc:  # noqa: BLE001
         record_event("error", instance_id, f"install failed: {exc}")
@@ -2594,15 +2606,18 @@ def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], jo
         job.finish("error", f"ERROR: {exc}")
 
 
-def do_rebuild(rec: dict[str, Any], job: Job, version: str | None = None):
+def do_rebuild(rec: dict[str, Any], job: Job, version: str | None = None,
+               preserve_selection: bool = False):
     """Force a fresh pull/build of an existing instance."""
     integration_id = rec.get("integration_id", rec["id"])
     entry = resolve_integration_entry(integration_id) or entry_from_record(rec)
     if not entry.get("repository"):
         job.finish("error", "ERROR: no source repository is stored for this integration")
         return
+    selection = version_selection(rec) if preserve_selection or not version else None
+    target = version or ("latest" if selection == "latest" else rec.get("version", "latest"))
     do_install(entry, rec["instance_id"], rec.get("instance", 1), int(rec["port"]),
-               rec.get("env", {}), job, version or rec.get("version", "latest"))
+               rec.get("env", {}), job, target, selection=selection)
 
 
 # ---- install from an Unfolded Circle release archive (.tar.gz) --------------
@@ -2950,6 +2965,7 @@ class ConfigBody(BaseModel):
 
 class RebuildBody(BaseModel):
     version: str | None = None
+    preserve_selection: bool = False
 
 
 class RemoteBody(BaseModel):
@@ -3356,7 +3372,7 @@ def api_rebuild(instance_id: str, body: RebuildBody) -> dict[str, str]:
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
     job = new_job("rebuild", instance_id, int(rec["port"]))
-    threading.Thread(target=do_rebuild, args=(rec, job, body.version), daemon=True).start()
+    threading.Thread(target=do_rebuild, args=(rec, job, body.version, body.preserve_selection), daemon=True).start()
     return {"job_id": job.id}
 
 
@@ -4701,7 +4717,7 @@ def _auto_update_instance(iid: str, target: str) -> None:
                 return
             job = new_job("auto-update", iid, int(rec["port"]))
         record_event("update", iid, f"auto-updating {rec.get('label', iid)} to {target}")
-        do_rebuild(rec, job, version=target)
+        do_rebuild(rec, job, version=target, preserve_selection=True)
     except Exception as exc:
         if job is not None:
             job.finish("error", f"ERROR: {exc}")
