@@ -22,6 +22,7 @@
     d.showModal();return {d,body,foot,close};
   }
   function field(body,title,input,hint=''){
+    input.setAttribute('aria-label',title);
     const row=el('label',null,'p1-field');row.append(el('span',title),input);
     if(hint)row.append(p(hint));body.append(row);return input;
   }
