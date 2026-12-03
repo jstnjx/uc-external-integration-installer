@@ -1,0 +1,102 @@
+"""Authenticated P2 API and orchestration regression tests."""
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from fastapi.testclient import TestClient
+
+os.environ["UC_INSTALLER_DISABLE_BACKGROUND"] = "1"
+if "UC_INSTALLER_DATA" not in os.environ:
+    _test_data = tempfile.TemporaryDirectory()
+    os.environ["UC_INSTALLER_DATA"] = _test_data.name
+
+import uc_installer as app
+from installer_services.monitoring import History
+from installer_services.repository_auth import RepositoryCredentials
+
+
+class P2ApiTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        cfg = root / "config" / "a"; cfg.mkdir(parents=True)
+        (cfg / "settings.json").write_text("{}")
+        self.record = {"id": "a", "instance_id": "a", "integration_id": "a", "driver_id": "a",
+                       "port": 8000, "name": "A", "env": {"SECRET": "not-public"},
+                       "repository": "https://github.com/owner/repo"}
+        p = patch.multiple(app, token_val=Mock(return_value="test-token"),
+                           DATA_DIR=root, CONFIG_DIR=root/"config", RUNTIME_DATA_DIR=root/"runtime",
+                           APPS_DIR=root/"apps", BACKUP_DIR=root/"backups", SNAPSHOT_DIR=root/"snapshots",
+                           BACKUP_FREEZE_FILE=root/"freeze.json", RESTORE_MANIFEST=root/"restore-manifest.json",
+                           BACKUP_SCHEDULE_FILE=root/"schedule.json", BACKUP_DESTINATION_FILE=root/"destination.json",
+                           HISTORY=History(root/"history.sqlite3"), REPO_CREDENTIALS=RepositoryCredentials(root/"credentials.json"),
+                           load_state=Mock(return_value={"integrations": {"a": self.record}}),
+                           load_remotes=Mock(return_value={"remotes": {}, "active": None}),
+                           _deployment_pending=Mock(return_value=[]), _request_snapshots=Mock(),
+                           JOBS={}, docker_available=Mock(return_value=True), _host_port_bound=Mock(return_value=False))
+        p.start()
+        self.addCleanup(p.stop)
+        self.client = TestClient(app.app)
+        self.addCleanup(self.client.close)
+        self.auth = {"Authorization": "Bearer test-token"}
+
+    def test_routes_require_authentication(self):
+        for path in ("/api/metrics/history", "/api/backups", "/api/instances/a/recovery-policy",
+                     "/api/instances/a/config-files", "/api/instances/a/advanced-runtime", "/api/repository-credentials"):
+            self.assertEqual(self.client.get(path).status_code, 401, path)
+
+    def test_runtime_rejects_conflict_before_creating_job(self):
+        self.record["advanced_runtime"] = {}
+        app.load_state.return_value["integrations"]["b"] = {"id": "b", "port": 9999}
+        response = self.client.put("/api/instances/a/advanced-runtime", headers=self.auth,
+                                   json={"settings": {"network": "bridge", "ports": [{"host": 9999, "container": 8080}]}})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(app.JOBS, {})
+
+    def test_config_file_etag_rejected_before_operation(self):
+        response = self.client.put("/api/instances/a/config-file", headers=self.auth,
+                                   json={"path": "settings.json", "content": "{}", "etag": "stale"})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(app.JOBS, {})
+
+    def test_schedule_and_destination_secrets_are_never_returned(self):
+        s = self.client.put("/api/backups/schedule", headers=self.auth,
+                            json={"enabled": True, "interval_hours": 24, "retain": 3, "passphrase": "test-backup-secret"})
+        self.assertEqual(s.status_code, 200, s.text)
+        d = self.client.put("/api/backups/destination", headers=self.auth,
+                            json={"settings": {"kind": "webdav", "url": "https://backup.example/dav",
+                                               "username": "user", "password": "offsite-secret"}})
+        self.assertEqual(d.status_code, 200, d.text)
+        data = self.client.get("/api/backups", headers=self.auth)
+        self.assertEqual(data.status_code, 200, data.text)
+        self.assertNotIn("test-backup-secret", data.text)
+        self.assertNotIn("offsite-secret", data.text)
+
+    def test_repository_token_not_returned_and_manifest_redacted(self):
+        r = self.client.put("/api/repository-credentials", headers=self.auth,
+                            json={"repository": "owner/repo", "token": "my-scoped-secret"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.client.get("/api/repository-credentials", headers=self.auth).json(),
+                         {"repositories": ["owner/repo"]})
+        with patch.object(app, "api_registrations", return_value={"a": []}):
+            manifest = self.client.get("/api/deployment-manifest", headers=self.auth)
+        self.assertEqual(manifest.status_code, 200)
+        self.assertIn("SECRET", manifest.text)
+        self.assertNotIn("not-public", manifest.text)
+
+    def test_fresh_restore_does_not_replace_existing_deployment(self):
+        result = self.client.post("/api/backups/restore", headers=self.auth,
+                                  files={"file": ("backup.ucbackup", b"invalid")},
+                                  data={"passphrase": "test-backup-secret"})
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual(app.JOBS, {})
+
+    def test_backup_freeze_blocks_mutating_operations(self):
+        app.BACKUP_FREEZE_FILE.write_text("[]")
+        r = self.client.put("/api/backups/schedule", headers=self.auth,
+                            json={"enabled": False})
+        self.assertEqual(r.status_code, 409)
