@@ -68,6 +68,8 @@ from installer_services.monitoring import History, DEFAULT_POLICY, normalize_pol
 from installer_services.advanced import (normalize_runtime, docker_options, managed_mounts, config_files,
     read_config, write_config, validate_text, tree_size, inspection, instance_name)
 from installer_services.repository_auth import RepositoryCredentials, repo_key
+from installer_services.backup_destinations import destination_settings, public_destination, copy_backup
+from installer_services.snapshots import retain_snapshot, list_snapshots, snapshot_path
 from installer_services.disaster import (create_backup, decrypt_archive, extract_portable, import_fresh,
     recover_import, resume_frozen, schedule_settings, public_schedule, schedule_due, backup_files,
     backup_path, prune_backups, private_dir, FILES as BACKUP_FILES, TREES as BACKUP_TREES)
@@ -141,6 +143,8 @@ HISTORY = History(DATA_DIR / "monitoring.sqlite3")
 REPO_CREDENTIALS = RepositoryCredentials(DATA_DIR / "repository-credentials.json")
 BACKUP_DIR = DATA_DIR / "backups"
 BACKUP_SCHEDULE_FILE = DATA_DIR / "backup-schedule.json"
+BACKUP_DESTINATION_FILE = DATA_DIR / "backup-destination.json"
+SNAPSHOT_DIR = DATA_DIR / "config-snapshots"
 BACKUP_FREEZE_FILE = DATA_DIR / "backup-freeze.json"
 RESTORE_MANIFEST = DATA_DIR / "restore-manifest.json"
 _startup_ready = threading.Event()
@@ -1846,7 +1850,7 @@ def _deployment_pending(instance_id):
 def _ensure_system_idle():
     if not _startup_ready.is_set():
         raise HTTPException(503, "Installer startup recovery in progress")
-    if BACKUP_FREEZE_FILE.exists() or (DATA_DIR / ".disaster-import" / "journal.json").exists():
+    if BACKUP_FREEZE_FILE.exists() or (DATA_DIR / ".disaster-import").exists():
         raise HTTPException(409, "Backup or disaster import recovery is required")
     with _jobs_lock:
         if any(j.kind in ("system-backup", "system-restore", "backup-recovery") and j.status == "running"
@@ -1986,6 +1990,10 @@ def _run_container(
                                      _prepare_config_directory, image, job))
         if prepare_change is not None:
             prepare_change()
+            _prepare_config_directory(image, cfg, job)
+            volumes.update(_runtime_volumes(entry, instance_id, image, job))
+            volumes.update(managed_mounts(RUNTIME_DATA_DIR / instance_id / "custom-mounts", runtime,
+                                          _prepare_config_directory, image, job))
 
     def create():
         job.stage(75, "Waiting for port release")
@@ -2058,7 +2066,8 @@ def _run_container(
            restore_record=_restore_deployment_record, remote_verify=service.verify,
            prior_ready=bool(existing and existing.status == "running" and prev.get("port")
                             and _tcp_port_accepting(int(prev["port"]))),
-           verify_restored=_verify_restored_container)
+           verify_restored=_verify_restored_container,
+           snapshot_callback=lambda journal: retain_snapshot(SNAPSHOT_DIR, instance_id, journal, previous))
     record_event("install", instance_id, f"{label} started on port {port} ({source})")
     _request_snapshots("remotes", "overview")
     job.log("Done.")
@@ -2999,7 +3008,13 @@ def api_remove(instance_id: str, purge: bool = False, acknowledge_dependencies: 
         c.remove(force=True)
     forget_integration(instance_id)
     HISTORY.forget(instance_id)
+    if RESTORE_MANIFEST.exists():
+        manifest = _restore_manifest_data()
+        manifest.get("instances", {}).pop(instance_id, None)
+        atomic_json(RESTORE_MANIFEST, manifest)
     if purge:
+        shutil.rmtree(SNAPSHOT_DIR / instance_id, ignore_errors=True)
+        shutil.rmtree(DATA_DIR / "config-history" / instance_id, ignore_errors=True)
         shutil.rmtree(CONFIG_DIR / instance_id, ignore_errors=True)
         shutil.rmtree(RUNTIME_DATA_DIR / instance_id, ignore_errors=True)
         # only drop the shared source clone when no sibling instances remain
@@ -4372,7 +4387,8 @@ def api_storage():
                      "source_bytes": tree_size(APPS_DIR / (rec.get("integration_id") or iid)),
                      "config_bytes": tree_size(CONFIG_DIR / iid),
                      "runtime_bytes": tree_size(RUNTIME_DATA_DIR / iid),
-                     "file_history_bytes": tree_size(DATA_DIR / "config-history" / iid)})
+                     "file_history_bytes": tree_size(DATA_DIR / "config-history" / iid),
+                     "snapshot_bytes": tree_size(SNAPSHOT_DIR / iid)})
     disk = shutil.disk_usage(DATA_DIR)
     return _integration_setup_response({"instances": rows, "backup_bytes": sum(p.stat().st_size for p in backup_files(BACKUP_DIR)),
                                        "monitoring_bytes": sum(p.stat().st_size for p in DATA_DIR.glob("monitoring.sqlite3*") if p.is_file()),
@@ -4433,9 +4449,9 @@ def api_save_recovery_policy(instance_id: str, body: RecoveryPolicyBody):
     _installed_record(instance_id)
     try:
         policy = normalize_policy(body.policy)
+        container = _owned_container(instance_id, required=False) if policy["enabled"] else None
         row = HISTORY.set_policy(instance_id, policy, body.reset)
         if policy["enabled"] and not row["suspended"] and not row["attempts"]:
-            container = _owned_container(instance_id, required=False)
             if container is None or container.status not in ("running", "restarting"):
                 HISTORY.suspend(instance_id, True)
         return HISTORY.recovery(instance_id)
@@ -4554,7 +4570,15 @@ def _backup_schedule():
 def _backup_metadata(records):
     return {"settings.json": load_settings(), "remotes.json": load_remotes(),
             "alerts.json": load_alert_settings(), "repository-credentials.json": REPO_CREDENTIALS.load(),
+            "backup-destination.json": _backup_destination(),
             "recovery-policies.json": HISTORY.export_policies(records)}
+
+
+def _backup_destination():
+    try:
+        return json.loads(BACKUP_DESTINATION_FILE.read_text())
+    except FileNotFoundError:
+        return {"kind": "none"}
 
 
 def _backup_job(job, password, scheduled):
@@ -4570,6 +4594,22 @@ def _backup_job(job, password, scheduled):
                 atomic_json(BACKUP_SCHEDULE_FILE, schedule)
             if schedule.get("enabled"):
                 prune_backups(BACKUP_DIR, schedule["retain"])
+        destination = _backup_destination()
+        if destination.get("kind") != "none":
+            try:
+                job.stage(95, "Copying encrypted backup to configured destination")
+                copy_backup(BACKUP_DIR / filename, destination)
+                job.log("Encrypted backup copied to configured destination")
+            except Exception as exc:
+                message = f"Local archive {filename} saved; destination copy failed ({type(exc).__name__})"
+                if scheduled:
+                    with _backup_schedule_lock:
+                        schedule = _backup_schedule()
+                        schedule["last_error"] = message
+                        atomic_json(BACKUP_SCHEDULE_FILE, schedule)
+                record_event("error", None, "Backup destination copy failed; local archive retained")
+                job.finish("error", message)
+                return
         record_event("state", None, "Encrypted disaster backup created")
         job.finish("success", filename)
     except Exception as exc:
@@ -4612,9 +4652,10 @@ class PortableBackupBody(BaseModel):
 @app.get("/api/backups", dependencies=[Depends(require_token)])
 def api_portable_backups():
     return _integration_setup_response({"schedule": public_schedule(_backup_schedule()),
+        "destination": public_destination(_backup_destination()),
         "files": [{"name": p.name, "size": p.stat().st_size, "created_at": p.stat().st_mtime}
                   for p in backup_files(BACKUP_DIR)],
-        "recovery_required": BACKUP_FREEZE_FILE.exists() or (DATA_DIR / ".disaster-import" / "journal.json").exists(),
+        "recovery_required": BACKUP_FREEZE_FILE.exists() or (DATA_DIR / ".disaster-import").exists(),
         "restored_instances": _restore_manifest_data().get("instances", {})})
 
 
@@ -4710,7 +4751,7 @@ def _recreate_missing(rec, desired, job):
 
 
 def _disaster_restore_job(upload, password, job):
-    global _settings_cache
+    global _settings_cache, _alerts_cache
     imported = False
     try:
         with tempfile.TemporaryDirectory(prefix=".restore-", dir=DATA_DIR) as work:
@@ -4746,10 +4787,12 @@ def _disaster_restore_job(upload, password, job):
                     raise RuntimeError("Unmanaged container name conflict")
                 _validated_runtime(entry_from_record(rec), rec["port"], rec.get("advanced_runtime"))
             job.stage(50, "Importing verified deployment data")
-            import_fresh(DATA_DIR, stage, (BACKUP_FILES - {"recovery-policies.json"}) | BACKUP_TREES, manifest)
+            import_fresh(DATA_DIR, stage, BACKUP_FILES | BACKUP_TREES, manifest)
             imported = True
             _settings_cache = None
-            policies = json.loads((stage / "recovery-policies.json").read_text()) if (stage / "recovery-policies.json").exists() else {}
+            _alerts_cache = None
+            policies_path = DATA_DIR / "recovery-policies.json"
+            policies = json.loads(policies_path.read_text()) if policies_path.exists() else {}
             failed = []
             for index, (iid, rec) in enumerate(load_state()["integrations"].items()):
                 job.stage(55 + int(40 * index / max(1, len(state["integrations"]))), f"Recreating {iid}")
@@ -4800,6 +4843,11 @@ def api_restore_portable_backup(file: UploadFile = File(...), passphrase: str = 
 def _retry_recreate_job(rec, desired, job):
     try:
         _recreate_missing(rec, desired, job)
+        policy_path = DATA_DIR / "recovery-policies.json"
+        if policy_path.exists():
+            policy = json.loads(policy_path.read_text()).get(rec["id"])
+            if policy:
+                HISTORY.set_policy(rec["id"], policy, reset=True)
         job.finish("success")
     except Exception as exc:
         job.finish("error", f"Recreation failed: {exc}")
@@ -4829,9 +4877,120 @@ def api_recover_backup():
     try:
         recover_import(DATA_DIR)
         resume_frozen(BACKUP_FREEZE_FILE, _container_for)
+        _cleanup_backup_work()
     except Exception as exc:
         raise HTTPException(409, f"Backup recovery remains incomplete ({type(exc).__name__})")
     return {"recovered": True}
+
+
+def _cleanup_backup_work():
+    # An interrupted backup may leave unencrypted work files, always in a
+    # private directory. Only clean them after interrupted state has recovered.
+    for root, patterns in ((BACKUP_DIR, (".work-*",)), (DATA_DIR, (".restore-*", ".encrypted-upload-*"))):
+        if not root.exists() or root.is_symlink():
+            continue
+        for pattern in patterns:
+            for path in root.glob(pattern):
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink(missing_ok=True)
+
+
+class DestinationBody(BaseModel):
+    settings: dict[str, Any]
+
+
+@app.put("/api/backups/destination", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_save_backup_destination(body: DestinationBody):
+    _ensure_system_idle()
+    try:
+        settings = destination_settings(body.settings, _backup_destination())
+        if settings["kind"] == "local":
+            directory = Path(settings["directory"])
+            if directory == DATA_DIR.resolve() or DATA_DIR.resolve() in directory.parents:
+                raise ValueError("Choose a destination outside the installer data directory")
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+    atomic_json(BACKUP_DESTINATION_FILE, settings)
+    return public_destination(settings)
+
+
+@app.get("/api/instances/{instance_id}/snapshots", dependencies=[Depends(require_token)])
+def api_instance_snapshots(instance_id: str):
+    _installed_record(instance_id)
+    return _integration_setup_response({"snapshots": [{"name": p.name, "size": p.stat().st_size,
+        "created_at": p.stat().st_mtime} for p in list_snapshots(SNAPSHOT_DIR, instance_id)]})
+
+
+@app.get("/api/instances/{instance_id}/snapshots/{filename}", dependencies=[Depends(require_token)])
+def api_download_snapshot(instance_id: str, filename: str):
+    _installed_record(instance_id)
+    try:
+        file = snapshot_path(SNAPSHOT_DIR, instance_id, filename)
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(404, "Snapshot not found")
+    return FileResponse(file, filename=f"{instance_id}-{filename}", media_type="application/gzip",
+                        headers={"Cache-Control": "no-store"})
+
+
+class SnapshotRestoreBody(BaseModel):
+    config: bool = True
+    runtime: bool = True
+
+
+@app.post("/api/instances/{instance_id}/snapshots/{filename}/restore", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_restore_snapshot(instance_id: str, filename: str, body: SnapshotRestoreBody):
+    _ensure_instance_idle(instance_id)
+    rec = _installed_record(instance_id)
+    if not body.config and not body.runtime:
+        raise HTTPException(400, "Select configuration and/or runtime data")
+    try:
+        file = snapshot_path(SNAPSHOT_DIR, instance_id, filename)
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(404, "Snapshot not found")
+    destinations = _deployment_paths(instance_id)
+    destinations = {k:v for k,v in destinations.items() if (body.config if k == "config" else body.runtime)}
+    # Retention may prune this snapshot during the transaction. Preserve it as
+    # an open stream before the new pre-deployment snapshot is generated.
+    stream = file.open("rb")
+    def worker(job):
+        try:
+            _reconfigure_extended(rec, job, None, lambda: restore_instance_backup(stream, destinations, replace=True))
+        finally:
+            stream.close()
+    try:
+        job = new_job("snapshot-restore", instance_id, int(rec["port"]))
+    except Exception:
+        stream.close()
+        raise
+    threading.Thread(target=worker, args=(job,), daemon=True).start()
+    return {"job_id": job.id}
+
+
+@app.get("/api/deployment-manifest", dependencies=[Depends(require_token)])
+def api_deployment_manifest():
+    records = load_state()["integrations"]
+    fields = ("id", "integration_id", "instance", "name", "label", "driver_id", "repository",
+              "image", "image_id", "source", "port", "version", "version_selection", "update_policy",
+              "advanced_runtime")
+    rows = []
+    registrations = api_registrations()
+    for iid, rec in records.items():
+        row = {key:rec.get(key) for key in fields}
+        # Environment values and credentials are available only in the
+        # encrypted disaster backup, never the portable redacted manifest.
+        row["environment_keys"] = sorted((rec.get("env") or {}).keys())
+        row["registrations"] = [{"remote_id": r.get("remote_id"), "remote_name": r.get("remote_name"),
+                                 "version": r.get("version"), "stale": r.get("stale")}
+                                for r in registrations.get(iid, [])]
+        rows.append(row)
+    result = {"format": 1, "created_at": datetime.now(timezone.utc).isoformat(),
+              "integrations": rows, "remotes": [_mask(r) for r in load_remotes().get("remotes", {}).values()]}
+    return JSONResponse(result, headers={"Cache-Control": "no-store",
+                        "Content-Disposition": 'attachment; filename="uc-deployment-manifest.json"'})
 
 
 def _p2_monitor():
@@ -5228,7 +5387,7 @@ async def api_instance_restore(instance_id: str, file: UploadFile = File(...)) -
         if not docker_available():
             raise HTTPException(503, "Docker is not available")
         job = new_job("instance-restore", instance_id, int(rec["port"]))
-        threading.Thread(target=_reconfigure_extended, args=(rec, job, None, lambda: restore_instance_backup(data, destinations)), daemon=True).start()
+        threading.Thread(target=_reconfigure_extended, args=(rec, job, None, lambda: restore_instance_backup(data, destinations, replace=True)), daemon=True).start()
         return {"job_id": job.id, "status": "queued"}
 
 
@@ -5495,7 +5654,9 @@ def api_get_alerts() -> dict[str, Any]:
 
 
 @app.put("/api/settings/alerts", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_put_alerts(body: AlertSettingsBody) -> dict[str, Any]:
+    _ensure_system_idle()
     result = save_alert_settings(body.webhook, body.events)
     record_event("state", None, "notification settings changed")
     return result
@@ -5884,6 +6045,7 @@ def _startup_reconcile():
         with _allocation_lock:
             recover_import(DATA_DIR)
             resume_frozen(BACKUP_FREEZE_FILE, _container_for)
+            _cleanup_backup_work()
             for journal in journals(DEPLOYMENT_DIR):
                 iid = journal.data["instance_id"]
                 try:

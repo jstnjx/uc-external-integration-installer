@@ -234,7 +234,7 @@
       const data=await api('/api/storage',{timeout:120000});if(!m.d.open)return;status.remove();
       m.body.append(p('Disk free: '+bytes(data.disk.free)+' of '+bytes(data.disk.total)),p('Portable encrypted backups: '+bytes(data.backup_bytes)),p('Monitoring database: '+bytes(data.monitoring_bytes)),p('Image and source sizes may be shared by multiple instances; do not sum them as physical disk consumption.'));
       for(const row of data.instances.filter(x=>!id||x.id===id)){
-        const box=section(m.body,row.name);box.append(p('Image: '+bytes(row.image_bytes)),p('Source: '+bytes(row.source_bytes)),p('Configuration: '+bytes(row.config_bytes)),p('Runtime data: '+bytes(row.runtime_bytes)),p('File history: '+bytes(row.file_history_bytes)));
+        const box=section(m.body,row.name);box.append(p('Image: '+bytes(row.image_bytes)),p('Source: '+bytes(row.source_bytes)),p('Configuration: '+bytes(row.config_bytes)),p('Runtime data: '+bytes(row.runtime_bytes)),p('File history: '+bytes(row.file_history_bytes)),p('Retained deployment snapshots: '+bytes(row.snapshot_bytes)));
       }
     }catch(error){status.textContent=error.message;}
   };
@@ -249,7 +249,7 @@
     if(!backupData)return;
     const installed=INSTALLED.map(i=>[i.id,i.status]),signature=JSON.stringify([backupData,installed]);if(signature===backupSignature)return;backupSignature=signature;
     const schedule=backupData.schedule||{},summary=E('backupScheduleSummary'),rows=E('backupRows'),notice=E('backupNotice'),restore=E('restoreRows');
-    summary.replaceChildren(el('h3','Automatic backups'),p(schedule.enabled?'Every '+schedule.interval_hours+' hours · Retain '+schedule.retain+' archives':'Schedule disabled'),p('Last successful scheduled backup: '+date(schedule.last_success)));
+    summary.replaceChildren(el('h3','Automatic backups'),p(schedule.enabled?'Every '+schedule.interval_hours+' hours · Retain '+schedule.retain+' archives':'Schedule disabled'),p('Last successful scheduled backup: '+date(schedule.last_success)),p('Encrypted copy destination: '+(backupData.destination?.kind||'none')));
     if(schedule.last_error)summary.append(p(schedule.last_error,'p1-warning'));
     rows.replaceChildren();
     for(const item of backupData.files||[]){
@@ -313,6 +313,71 @@
       const result=await api('/api/backups/restore',{method:'POST',body:fd,headers:h,timeout:600000});
       showJob(m,result,'Restoring disaster backup');
     });
+  };
+  // Optional off-host copies of encrypted backups.
+  window.openBackupDestination=async()=>{
+    const m=modal('Backup destination','Encrypted copies after each successful local backup');
+    try{
+      const data=await api('/api/backups'),s=data.destination||{kind:'none'};if(!m.d.open)return;
+      const kind=select(m.body,'Destination',[['none','Local backups only'],['local','Additional local directory'],['sftp','SFTP'],['webdav','WebDAV (HTTPS)'],['s3','S3-compatible storage']],s.kind);
+      const fields=el('div');m.body.append(fields);
+      let inputs={};
+      function render(){
+        fields.replaceChildren();inputs={};const old=kind.value===s.kind?s:{};
+        function add(key,label,type='text',fallback='',hint=''){inputs[key]=input(fields,label,old[key]??fallback,type,hint);if(type==='password')inputs[key].autocomplete='new-password';}
+        if(kind.value==='local')add('directory','Existing absolute local directory','text','','A mounted external disk or network filesystem is supported.');
+        else if(kind.value==='webdav'){add('url','HTTPS collection URL');add('username','Username');add('password','Password','password','',old.password_set?'Leave blank to retain existing password.':'');}
+        else if(kind.value==='sftp'){
+          add('host','SSH host');inputs.port=number(fields,'SSH port',old.port||22,1,65535);
+          add('username','Username');add('password','SSH password','password','',old.password_set?'Leave blank to retain existing password.':'');
+          add('directory','Existing remote directory','text','/backups');
+          add('fingerprint','Verified SSH host key SHA256 fingerprint','text','','Compare against the server’s key through a trusted channel.');
+        }else if(kind.value==='s3'){
+          add('endpoint','HTTPS S3 endpoint (blank = AWS)');add('region','Region','text','us-east-1');add('bucket','Bucket');add('prefix','Object prefix','text','uc-installer');
+          add('access_key','Access key ID','password','',old.access_key_set?'Leave blank to retain existing access key.':'');
+          add('secret_key','Secret access key','password','',old.secret_key_set?'Leave blank to retain existing secret.':'');
+        }
+      }
+      kind.onchange=render;render();
+      m.body.append(p('Credentials are stored locally in a private file. Only completed encrypted archives are copied. Local retention does not delete remote copies; configure destination lifecycle separately.'));
+      saveAction(m,'Save destination',async()=>{
+        const settings={kind:kind.value};
+        for(const [key,n] of Object.entries(inputs))settings[key]=key==='port'?Number(n.value):n.value.trim();
+        await api('/api/backups/destination',json('PUT',{settings}));m.d.close();toast('Backup destination saved','ok');await loadPortableBackups();
+      });
+    }catch(error){m.body.append(p(error.message,'p1-warning'));}
+  };
+  window.downloadDeploymentManifest=async()=>{
+    try{
+      const data=await api('/api/deployment-manifest');
+      const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+      const link=el('a');link.href=url;link.download='uc-deployment-manifest.json';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+    }catch(error){toast(error.message,'bad');}
+  };
+  window.openInstanceSnapshots=async id=>{
+    const m=modal('Deployment configuration snapshots',name(id)),status=p('Loading snapshots…');m.body.append(status);
+    try{
+      const data=await api(path(id,'snapshots'));if(!m.d.open)return;status.remove();
+      m.body.append(p('The five newest pre-deployment snapshots contain the previous configuration and persistent runtime data. Restoring selected sections uses a new transaction with rollback. Image/version history is not changed.'));
+      for(const row of data.snapshots){
+        const box=section(m.body,date(row.created_at),bytes(row.size)+' · '+row.name);
+        const config=check(box,'Restore configuration',true),runtime=check(box,'Restore persistent runtime data',true);
+        const ack=check(box,'I confirm replacing the selected files and restarting the integration if running.');
+        const button=btn('Restore selected sections',()=>busy(m,button,async()=>{
+          if(!ack.checked||(!config.checked&&!runtime.checked))throw Error('Select and confirm the sections to restore.');
+          const result=await api(path(id,'snapshots/'+enc(row.name)+'/restore'),json('POST',{config:config.checked,runtime:runtime.checked}));showJob(m,result,'Restoring configuration snapshot for '+name(id));
+        }),'primary');box.append(button);
+        box.append(btn('Download unencrypted snapshot',async()=>{
+          if(!confirm('This snapshot may contain credentials. Download the unencrypted archive?'))return;
+          try{
+            const response=await fetch(path(id,'snapshots/'+enc(row.name)),{headers:headers()});
+            if(!response.ok)throw Error('Snapshot download failed (HTTP '+response.status+')');
+            const url=URL.createObjectURL(await response.blob()),link=el('a');link.href=url;link.download=id+'-'+row.name;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+          }catch(error){toast(error.message,'bad');}
+        }));
+      }
+      if(!data.snapshots.length)m.body.append(p('Snapshots appear after an existing deployment is updated or reconfigured.'));
+    }catch(error){status.textContent=error.message;}
   };
   // Scoped private repository credentials.
   window.openRepositoryCredentials=async()=>{

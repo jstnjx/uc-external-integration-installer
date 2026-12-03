@@ -137,7 +137,7 @@
 <div id="metricsInstances" class="p2-metric-selection"></div><p class="hint" id="metricsStatus" role="status"></p><div id="metricsChart" class="p2-chart"></div><div id="metricsSummary" class="p2-summary"></div>
 </section>
 <section id="backups" style="display:none">
-<div class="section-head"><div><h3>Backups and disaster recovery</h3><p>Encrypted portable archives with exact Docker images, runtime data and installer settings.</p></div><div class="section-actions"><button class="btn btn-line" onclick="openBackupSchedule()">Schedule</button><button class="btn btn-line" onclick="openRepositoryCredentials()">Private repositories</button><button class="btn btn-line" onclick="openStorageUsage()">Storage</button><button class="btn btn-primary" onclick="openCreateBackup()">Create backup</button><button class="btn btn-line" onclick="openDisasterRestore()">Restore to this host</button></div></div>
+<div class="section-head"><div><h3>Backups and disaster recovery</h3><p>Encrypted portable archives with exact Docker images, runtime data and installer settings.</p></div><div class="section-actions"><button class="btn btn-line" onclick="openBackupSchedule()">Schedule</button><button class="btn btn-line" onclick="openBackupDestination()">Destination</button><button class="btn btn-line" onclick="downloadDeploymentManifest()">Export manifest</button><button class="btn btn-line" onclick="openRepositoryCredentials()">Private repositories</button><button class="btn btn-line" onclick="openStorageUsage()">Storage</button><button class="btn btn-primary" onclick="openCreateBackup()">Create backup</button><button class="btn btn-line" onclick="openDisasterRestore()">Restore to this host</button></div></div>
 <div id="backupNotice"></div><p class="hint" id="backupStatus" role="status"></p><div id="backupScheduleSummary" class="p2-section"></div><div id="backupRows" class="rows"></div><div id="restoreRows"></div>
 </section>
 </div><div class="workspace-panel" data-workspace-panel="true" id="cfgBack">
@@ -505,7 +505,7 @@
 <script src="/static/navigation.js?v=5.9.4-registry-preview-registration-fix"></script>
 <script src="/static/dialogs.js?v=5.9.3-registry-preview"></script>
 <script src="/static/logs.js?v=5.9.3-registry-preview"></script>
-<script src="/static/installed.js?v=5.9.7-p2"></script>
+<script src="/static/installed.js?v=5.9.8-p2"></script>
 <script src="/static/remotes.js?v=5.9.3-registry-preview"></script>
 <script src="/static/settings.js?v=5.9.3-registry-preview"></script>
 <script src="/static/operations.js?v=5.9.3-registry-preview"></script>
@@ -522,6 +522,6 @@
 <script src="/static/management.js?v=3"></script>
 <script src="/static/install-wizard.js?v=1"></script>
 <link rel="stylesheet" href="/static/operations-p2.css?v=1">
-<script src="/static/operations-p2.js?v=1"></script>
+<script src="/static/operations-p2.js?v=2"></script>
 </body>
 </html>
