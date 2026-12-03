@@ -153,6 +153,7 @@ SNAPSHOT_DIR = DATA_DIR / "config-snapshots"
 BACKUP_FREEZE_FILE = DATA_DIR / "backup-freeze.json"
 RESTORE_MANIFEST = DATA_DIR / "restore-manifest.json"
 _startup_ready = threading.Event()
+_shutdown_requested = threading.Event()
 if os.environ.get("UC_INSTALLER_DISABLE_BACKGROUND") == "1":
     _startup_ready.set()
 REGISTRY_CACHE = DATA_DIR / "registry.json"
@@ -5886,7 +5887,7 @@ def api_support_bundle(instance_id: str | None=None, include_logs: bool=False):
 async def api_dashboard_stream(request: Request):
     async def stream():
         old={}
-        while not await request.is_disconnected():
+        while not _shutdown_requested.is_set() and not await request.is_disconnected():
             try:
                 require_token(request.headers.get("authorization"), request.query_params.get("token"))
             except HTTPException:
@@ -5896,6 +5897,8 @@ async def api_dashboard_stream(request: Request):
                 # query a Remote or Docker from a browser event stream.
                 data=await asyncio.to_thread(api_dashboard)
                 jobs=await asyncio.to_thread(api_jobs)
+                if _shutdown_requested.is_set():
+                    break
                 for key,value in (("dashboard",data),("jobs",jobs)):
                     payload=json.dumps(value,separators=(",",":"),default=str)
                     signature=hashlib.sha256(payload.encode()).digest()
@@ -7033,4 +7036,13 @@ if __name__ == "__main__":
         print("WARNING: no access token is set — the web UI and Docker "
               "control are open to anyone who can reach this port.")
     print(f"UC External Integration Installer -> http://{host}:{port}  (data: {DATA_DIR})")
-    uvicorn.run(app, host=host, port=port)
+    # Uvicorn waits for active responses before running ASGI shutdown hooks.
+    # Notify long-lived dashboard streams at signal receipt, not in lifespan
+    # shutdown, and bound the wait for any other outstanding connections.
+    class InstallerServer(uvicorn.Server):
+        def handle_exit(self, sig, frame):
+            _shutdown_requested.set()
+            super().handle_exit(sig, frame)
+
+    InstallerServer(uvicorn.Config(app, host=host, port=port,
+                                   timeout_graceful_shutdown=10)).run()
