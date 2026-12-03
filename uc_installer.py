@@ -50,12 +50,13 @@ from installer_services.updates import (VersionService, _vkey, version_gt, versi
                                         update_policy, update_due, registry_versions,
                                         compute_update as _compute_update)
 from installer_services.remote import (_mask, parse_address, detect_host_ip, remote_request,
-                                      remote_all_drivers, _driver_url_port, _driver_is_ours)
+                                      remote_all_drivers, _driver_url_port, _driver_is_ours, driver_payload)
 from installer_services.docker_runtime import (get_docker, docker_available, _container_for,
                                                _host_port_bound, _wait_for_port_release,
-                                               _tcp_port_accepting, _verify_container_started)
-from installer_services.setup import setup_request, setup_metadata
-from installer_services.backup import backup_archive
+                                               _tcp_port_accepting, _verify_container_started,
+                                               _prepare_config_directory, prepare_runtime_volumes)
+from installer_services.setup import SetupService, setup_request, setup_metadata
+from installer_services.backup import backup_archive, restore_backup, restore_instance_backup, safe_extract as _safe_extract
 from installer_services.connectivity import RemoteConnectivity, tcp_probe, websocket_probe, result as connectivity_result
 from installer_services.deployment import atomic_json, deploy, journals, recover
 
@@ -529,25 +530,7 @@ def save_remotes(data: dict[str, Any]) -> None:
 
 def build_driver_payload(entry: dict[str, Any], rec: dict[str, Any],
                          advertise_ip: str, port: int) -> dict[str, Any]:
-    # instance-specific driver_id/name so multiple instances register distinctly
-    driver_id = rec.get("driver_id") or entry.get("driver_id") or rec.get("id") or entry.get("id")
-    name = rec.get("label") or entry.get("name") or rec.get("name") or driver_id
-    profile = external_runtime_profile(entry)
-    ws_path = str(profile.get("ws_path") or "").strip()
-    if ws_path and not ws_path.startswith("/"):
-        ws_path = "/" + ws_path
-    ws_path = ws_path.rstrip("/") if ws_path not in ("", "/") else ""
-    payload: dict[str, Any] = {
-        "driver_id": driver_id,
-        "name": {"en": name},
-        "version": rec.get("version") or entry.get("version") or "1.0.0",
-        "driver_url": f"ws://{advertise_ip}:{port}{ws_path}",
-    }
-    if entry.get("description"):
-        payload["description"] = {"en": entry["description"]}
-    if entry.get("author"):
-        payload["developer"] = {"name": entry["author"]}
-    return payload
+    return driver_payload(entry, rec, external_runtime_profile(entry), advertise_ip, port)
 
 
 # ---------------------------------------------------------------------------
@@ -1494,6 +1477,8 @@ def new_job(kind: str, integration_id: str, port: int | None = None) -> Job:
     job = Job(kind, integration_id)
     job.port = port
     with _jobs_lock:
+        if any(j.kind == "update" and j.integration_id == "self" and j.status == "running" for j in JOBS.values()):
+            raise HTTPException(409, "Installer update in progress")
         if any(j.integration_id == integration_id and j.status == "running" for j in JOBS.values()):
             raise HTTPException(409, "An operation is already running for this instance")
         JOBS[job.id] = job
@@ -1797,187 +1782,9 @@ def _build_image(entry: dict[str, Any], job: Job, version: str = "latest",
 
 
 
-def _container_file_text(container, path: str) -> str:
-    """Read a small text file from a created container without starting it."""
-    try:
-        stream, _ = container.get_archive(path)
-        data = b"".join(stream)
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
-            member = next((m for m in archive.getmembers() if m.isfile()), None)
-            if member is None:
-                return ""
-            extracted = archive.extractfile(member)
-            return extracted.read().decode("utf-8", errors="replace") if extracted else ""
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def _image_runtime_user(image: str) -> tuple[int, int, str]:
-    """Resolve the image's configured runtime user to a numeric UID/GID.
-
-    Docker image metadata may contain a numeric user (``1000:1000``), a named
-    user (``node``), or a mixed form. Named values are resolved from the image's
-    own /etc/passwd and /etc/group files using a temporary, never-started
-    container so this also works when the image has no shell.
-    """
-    client = get_docker()
-    img = client.images.get(image)
-    user_spec = str((img.attrs.get("Config") or {}).get("User") or "").strip()
-    if not user_spec:
-        return 0, 0, "root (image default)"
-
-    user_part, sep, group_part = user_spec.partition(":")
-    passwd_text = ""
-    group_text = ""
-    temp = None
-    try:
-        temp = client.containers.create(image)
-        passwd_text = _container_file_text(temp, "/etc/passwd")
-        group_text = _container_file_text(temp, "/etc/group")
-    finally:
-        if temp is not None:
-            try:
-                temp.remove(force=True)
-            except Exception:  # noqa: BLE001
-                pass
-
-    passwd_by_name: dict[str, tuple[int, int]] = {}
-    passwd_by_uid: dict[int, tuple[str, int]] = {}
-    for line in passwd_text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        fields = line.split(":")
-        if len(fields) < 4:
-            continue
-        try:
-            uid = int(fields[2])
-            gid = int(fields[3])
-        except ValueError:
-            continue
-        passwd_by_name[fields[0]] = (uid, gid)
-        passwd_by_uid[uid] = (fields[0], gid)
-
-    group_by_name: dict[str, int] = {}
-    for line in group_text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        fields = line.split(":")
-        if len(fields) < 3:
-            continue
-        try:
-            group_by_name[fields[0]] = int(fields[2])
-        except ValueError:
-            continue
-
-    primary_gid: int | None = None
-    if user_part.isdigit():
-        uid = int(user_part)
-        primary_gid = passwd_by_uid.get(uid, ("", uid))[1]
-    else:
-        resolved = passwd_by_name.get(user_part)
-        if resolved is None:
-            raise RuntimeError(
-                f"Image {image} runs as user '{user_part}', but that user could not "
-                "be resolved from the image's /etc/passwd file."
-            )
-        uid, primary_gid = resolved
-
-    if sep and group_part:
-        if group_part.isdigit():
-            gid = int(group_part)
-        else:
-            gid = group_by_name.get(group_part)
-            if gid is None:
-                raise RuntimeError(
-                    f"Image {image} runs as group '{group_part}', but that group could not "
-                    "be resolved from the image's /etc/group file."
-                )
-    else:
-        gid = primary_gid if primary_gid is not None else uid
-
-    return uid, gid, user_spec
-
-
-def _prepare_writable_directory(image: str, cfg: Path, job: Job, label: str = "config") -> None:
-    """Make a bind-mounted config directory writable by the runtime process.
-
-    Images that declare a non-root Docker USER can be prepared using that exact
-    UID/GID. Some images declare no user (or explicitly use root) and then drop
-    privileges from their entrypoint. Docker metadata cannot reveal the final
-    UID in that case, so the config tree must be writable by the entrypoint-
-    managed user.
-    """
-    cfg.mkdir(parents=True, exist_ok=True)
-    uid, gid, user_spec = _image_runtime_user(image)
-    entrypoint_managed_user = uid == 0 and gid == 0
-
-    try:
-        for root, dirs, files in os.walk(cfg):
-            root_path = Path(root)
-
-            if entrypoint_managed_user:
-                # The image starts as root but may switch to an unknown UID/GID.
-                # Directory write permission is required for atomic temp files
-                # such as /config/settings.json.tmp.
-                os.chmod(root_path, 0o777)
-            else:
-                os.chown(root_path, uid, gid)
-                os.chmod(root_path, 0o750)
-
-            for name in dirs:
-                path = root_path / name
-                if entrypoint_managed_user:
-                    os.chmod(path, 0o777, follow_symlinks=False)
-                else:
-                    os.chown(path, uid, gid, follow_symlinks=False)
-                    os.chmod(path, 0o750, follow_symlinks=False)
-
-            for name in files:
-                path = root_path / name
-                if entrypoint_managed_user:
-                    os.chmod(path, 0o666, follow_symlinks=False)
-                else:
-                    os.chown(path, uid, gid, follow_symlinks=False)
-                    os.chmod(path, 0o640, follow_symlinks=False)
-
-        if entrypoint_managed_user:
-            os.chmod(cfg, 0o777)
-            job.log(
-                "Image starts as root and may drop privileges in its entrypoint; "
-                f"prepared the {label} directory for the runtime user"
-            )
-        else:
-            os.chown(cfg, uid, gid)
-            os.chmod(cfg, 0o750)
-            job.log(f"Prepared {label} directory for image user {user_spec} ({uid}:{gid})")
-    except PermissionError as exc:
-        raise RuntimeError(
-            f"Cannot prepare {cfg} for the integration container. "
-            "The installer service must have permission to update its data directory."
-        ) from exc
-
-
-def _prepare_config_directory(image: str, cfg: Path, job: Job) -> None:
-    _prepare_writable_directory(image, cfg, job, "config")
-
-
 def _runtime_volumes(entry: dict[str, Any], instance_id: str, image: str,
                      job: Job) -> dict[str, dict[str, str]]:
-    volumes: dict[str, dict[str, str]] = {}
-    mounts = external_runtime_profile(entry).get("persistent_mounts") or []
-    if not isinstance(mounts, list):
-        return volumes
-    for mount in mounts:
-        if not isinstance(mount, dict):
-            continue
-        name = re.sub(r"[^a-zA-Z0-9_.-]", "-", str(mount.get("name") or "data"))
-        target = str(mount.get("target") or "").strip()
-        if not target.startswith("/"):
-            continue
-        host_path = RUNTIME_DATA_DIR / instance_id / name
-        _prepare_writable_directory(image, host_path, job, name)
-        volumes[str(host_path)] = {"bind": target, "mode": str(mount.get("mode") or "rw")}
-    return volumes
+    return prepare_runtime_volumes(RUNTIME_DATA_DIR, external_runtime_profile(entry), instance_id, image, job)
 
 
 def _deployment_paths(instance_id):
@@ -2097,7 +1904,10 @@ def _run_container(
 
     service = _connectivity_service()
     job.stage(60, "Capturing Remote registration baseline")
-    baseline = service.capture(previous, current, job)
+    known_remotes = set()
+    if previous and "remotes" in _snapshots:
+        known_remotes = {row["remote_id"] for row in api_registrations().get(instance_id, [])}
+    baseline = service.capture(previous, current, job, known_remote_ids=known_remotes)
     if baseline:
         job.log(f"Captured {len(baseline)} matching Remote registration(s)")
     else:
@@ -2291,17 +2101,6 @@ def _elf_arch(path: Path) -> str | None:
 
 def _host_platform() -> str:
     return _ARCH_PLATFORM.get(platform.machine().lower().replace("arm64", "aarch64"), "linux/amd64")
-
-
-def _safe_extract(tar: tarfile.TarFile, dest: Path, only: str | None = None) -> None:
-    dest = dest.resolve()
-    for m in tar.getmembers():
-        if only and m.name != only and not m.name.startswith(only.rstrip("/") + "/"):
-            continue
-        target = (dest / m.name).resolve()
-        if not str(target).startswith(str(dest)):
-            continue  # skip path traversal
-        tar.extract(m, dest)
 
 
 def do_install_archive(data: bytes, filename: str, job: Job):
@@ -2780,7 +2579,9 @@ class UpdateBody(BaseModel):
 
 
 @app.post("/api/update/apply", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_update_apply(body: UpdateBody | None = None) -> dict[str, str]:
+    _ensure_maintenance_idle()
     if not shutil.which("git"):
         raise HTTPException(500, "git is not installed on the host")
     ref = (body.ref if body else None)
@@ -3806,6 +3607,10 @@ def _integration_setup_metadata(remote, rec, driver_id):
     return setup_metadata(_integration_setup_request, _expected_driver_url, _driver_is_ours, remote, rec, driver_id)
 
 
+def _setup_service():
+    return SetupService(_integration_setup_request, _integration_setup_metadata, _request_snapshots)
+
+
 def _integration_setup_response(data):
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
@@ -3813,16 +3618,7 @@ def _integration_setup_response(data):
 @app.get("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
 def api_integration_setup_metadata(rid: str, instance_id: str):
     remote, rec, driver_id = _integration_setup_target(rid, instance_id)
-    driver = _integration_setup_metadata(remote, rec, driver_id)
-    path = "/intg/setup/" + urllib.parse.quote(driver_id, safe="")
-    session = _integration_setup_request(remote, "GET", path, missing_ok=True)
-    return _integration_setup_response({
-        "driver_id": driver_id,
-        "name": driver.get("name"),
-        "instance_count": driver.get("instance_count"),
-        "schema": driver.get("setup_data_schema"),
-        "session": session,
-    })
+    return _integration_setup_response(_setup_service().describe(remote, rec, driver_id))
 
 
 @app.post("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
@@ -3830,23 +3626,13 @@ def api_integration_setup_metadata(rid: str, instance_id: str):
 def api_integration_setup_start(rid: str, instance_id: str, body: IntegrationSetupStartBody):
     _ensure_instance_idle(instance_id)
     remote, rec, driver_id = _integration_setup_target(rid, instance_id)
-    _integration_setup_metadata(remote, rec, driver_id)
-    data = _integration_setup_request(remote, "POST", "/intg/setup", {
-        "driver_id": driver_id, "setup_data": body.setup_data,
-        "reconfigure": body.reconfigure, "language": "en",
-    })
-    if isinstance(data, dict) and data.get("state") == "OK":
-        _request_snapshots("remotes", "overview")
-    return _integration_setup_response(data)
+    return _integration_setup_response(_setup_service().start(remote, rec, driver_id, body.setup_data, body.reconfigure))
 
 
 @app.get("/api/remotes/{rid}/instances/{instance_id}/setup/status", dependencies=[Depends(require_token)])
 def api_integration_setup_status(rid: str, instance_id: str):
     remote, _, driver_id = _integration_setup_target(rid, instance_id)
-    data = _integration_setup_request(remote, "GET", "/intg/setup/" + urllib.parse.quote(driver_id, safe=""))
-    if isinstance(data, dict) and data.get("state") == "OK":
-        _request_snapshots("remotes", "overview")
-    return _integration_setup_response(data)
+    return _integration_setup_response(_setup_service().status(remote, driver_id))
 
 
 @app.put("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
@@ -3854,23 +3640,13 @@ def api_integration_setup_status(rid: str, instance_id: str):
 def api_integration_setup_input(rid: str, instance_id: str, body: IntegrationSetupInputBody):
     _ensure_instance_idle(instance_id)
     remote, rec, driver_id = _integration_setup_target(rid, instance_id)
-    if (body.input_values is None) == (body.confirm is None):
-        raise HTTPException(400, "Provide exactly one setup action")
-    _integration_setup_metadata(remote, rec, driver_id)
-    payload = {"input_values": body.input_values} if body.input_values is not None else {"confirm": body.confirm}
-    data = _integration_setup_request(remote, "PUT", "/intg/setup/" + urllib.parse.quote(driver_id, safe=""), payload)
-    if isinstance(data, dict) and data.get("state") == "OK":
-        _request_snapshots("remotes", "overview")
-    return _integration_setup_response(data)
+    return _integration_setup_response(_setup_service().input(remote, rec, driver_id, body.input_values, body.confirm))
 
 
 @app.put("/api/remotes/{rid}/instances/{instance_id}/setup/keepalive", dependencies=[Depends(require_token)])
 def api_integration_setup_keepalive(rid: str, instance_id: str):
     remote, _, driver_id = _integration_setup_target(rid, instance_id)
-    data = _integration_setup_request(remote, "PUT", "/intg/setup/" + urllib.parse.quote(driver_id, safe="") + "/keepalive")
-    if isinstance(data, dict) and data.get("state") == "OK":
-        _request_snapshots("remotes", "overview")
-    return _integration_setup_response(data)
+    return _integration_setup_response(_setup_service().keepalive(remote, driver_id))
 
 
 @app.delete("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
@@ -3878,9 +3654,7 @@ def api_integration_setup_keepalive(rid: str, instance_id: str):
 def api_integration_setup_abort(rid: str, instance_id: str):
     _ensure_instance_idle(instance_id)
     remote, rec, driver_id = _integration_setup_target(rid, instance_id)
-    _integration_setup_metadata(remote, rec, driver_id)
-    _integration_setup_request(remote, "DELETE", "/intg/setup/" + urllib.parse.quote(driver_id, safe=""), missing_ok=True)
-    return _integration_setup_response({"ok": True})
+    return _integration_setup_response(_setup_service().abort(remote, rec, driver_id))
 
 
 def _verify_restored_container(container, previous, job):
@@ -4242,7 +4016,9 @@ def api_settings_import(body: SettingsImportBody) -> dict[str, Any]:
 
 
 @app.post("/api/service/restart", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_service_restart() -> dict[str, Any]:
+    _ensure_maintenance_idle()
     if not _can_restart_service():
         raise HTTPException(409, f"Service restart is not available; restart {service_unit_val()} manually")
     record_event("state", None, f"installer service restart requested: {service_unit_val()}")
@@ -4295,12 +4071,7 @@ async def api_restore(file: UploadFile = File(...)) -> dict[str, Any]:
     with _allocation_lock:
         _ensure_maintenance_idle()
         try:
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
-                _safe_extract(tar, DATA_DIR, only="state.json")
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
-                _safe_extract(tar, DATA_DIR, only="config")
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
-                _safe_extract(tar, DATA_DIR, only="integration-data")
+            restore_backup(data, DATA_DIR)
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(400, f"Invalid backup archive: {exc}")
         record_event("state", None, "restored config, integration data, and state from backup")
@@ -4334,28 +4105,8 @@ async def api_instance_restore(instance_id: str, file: UploadFile = File(...)) -
             "config": CONFIG_DIR / instance_id,
             "integration-data": RUNTIME_DATA_DIR / instance_id,
         }
-        for dest in destinations.values():
-            dest.mkdir(parents=True, exist_ok=True)
         try:
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
-                for section, dest in destinations.items():
-                    base = dest.resolve()
-                    marker = section + "/"
-                    for member in tar.getmembers():
-                        if marker not in member.name:
-                            continue
-                        rel = member.name.split(marker, 1)[1]
-                        if not rel:
-                            continue
-                        target = (dest / rel).resolve()
-                        if not str(target).startswith(str(base)):
-                            continue
-                        original_name = member.name
-                        try:
-                            member.name = rel
-                            tar.extract(member, dest)
-                        finally:
-                            member.name = original_name
+            restore_instance_backup(data, destinations)
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(400, f"Invalid backup archive: {exc}")
         record_event("state", instance_id, "restored instance config and integration data from backup")

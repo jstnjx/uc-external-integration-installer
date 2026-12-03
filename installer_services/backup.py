@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import io
+import copy
 import tarfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 def backup_archive(paths: dict[str, Path], files: dict[str, bytes] | None = None) -> io.BytesIO:
@@ -19,3 +20,55 @@ def backup_archive(paths: dict[str, Path], files: dict[str, bytes] | None = None
                 tar.add(str(path), arcname=name)
     buf.seek(0)
     return buf
+
+def safe_extract(tar: tarfile.TarFile, dest: Path, only: str | None = None):
+    """Extract selected archive members with Python's safe data filter."""
+    if not hasattr(tarfile, "data_filter"):
+        raise RuntimeError("Update Python to a security-patched version with tarfile.data_filter")
+    selected = [m for m in tar.getmembers()
+                if not only or m.name == only or m.name.startswith(only.rstrip("/") + "/")]
+    tar.extractall(dest.resolve(), members=selected, filter="data")
+
+
+def restore_backup(data: bytes, dest: Path):
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+        for section in ("state.json", "config", "integration-data"):
+            safe_extract(tar, dest, only=section)
+
+
+def restore_instance_backup(data: bytes, destinations: dict[str, Path]):
+    """Restore data from an instance backup, including backups of another instance."""
+    if not hasattr(tarfile, "data_filter"):
+        raise RuntimeError("Update Python to a security-patched version with tarfile.data_filter")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+        selected = {section: [] for section in destinations}
+        roots = set()
+        for member in tar.getmembers():
+            path = PurePosixPath(member.name)
+            parts = path.parts
+            if path.is_absolute() or ".." in parts:
+                raise ValueError("Unsafe archive member path")
+            if len(parts) < 2 or parts[1] not in destinations:
+                continue
+            root, section = parts[:2]
+            roots.add(root)
+            if len(parts) == 2:
+                continue
+            item = copy.copy(member)
+            item.name = "/".join(parts[2:])
+            if item.islnk():
+                link = PurePosixPath(item.linkname)
+                if link.is_absolute() or ".." in link.parts or link.parts[:2] != (root, section):
+                    raise ValueError("Unsafe archive hard link")
+                item.linkname = "/".join(link.parts[2:])
+            selected[section].append(item)
+        if len(roots) != 1:
+            raise ValueError("Expected exactly one instance backup")
+        # Hard links must follow their source file; resolve relative targets
+        # through tarfile's safe filter and never follow a link outside dest.
+        for section, members in selected.items():
+            dest = destinations[section]
+            if dest.is_symlink():
+                raise ValueError("Persistent data root cannot be a symbolic link")
+            dest.mkdir(parents=True, exist_ok=True)
+            tar.extractall(dest.resolve(), members=members, filter="data")

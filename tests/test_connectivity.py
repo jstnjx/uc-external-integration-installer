@@ -140,3 +140,26 @@ class RemoteTests(unittest.TestCase):
         self.driver["driver_url"] = "ws://other:9000"
         with self.assertRaisesRegex(RuntimeError, "changed independently"):
             self.service.verify(baseline, self.job, rollback=True, timeout=0)
+
+    def test_known_offline_registration_defers_update(self):
+        self.request.side_effect = httpx.ConnectError("unreachable")
+        with self.assertRaisesRegex(RuntimeError, "update deferred"):
+            self.service.capture(self.previous, self.current, self.job, known_remote_ids={"r"})
+
+    def test_unknown_offline_remote_is_not_claimed_verified(self):
+        self.request.side_effect = httpx.ConnectError("unreachable")
+        self.assertEqual(self.service.capture(self.previous, self.current, self.job), [])
+        self.job.log.assert_called()
+
+    def test_idle_registration_must_not_regress_to_error(self):
+        self.driver["driver_state"] = "IDLE"
+        baseline = self.service.capture(self.previous, self.previous, self.job)
+        self.driver["driver_state"] = "ERROR"
+        with self.assertRaisesRegex(RuntimeError, "regressed"):
+            self.service.verify(baseline, self.job, timeout=0)
+
+    def test_changed_remote_endpoint_is_not_modified(self):
+        baseline = self.service.capture(self.previous, self.current, self.job)
+        self.remote["host"] = "different-remote"
+        with self.assertRaisesRegex(RuntimeError, "endpoint changed"):
+            self.service.verify(baseline, self.job, timeout=0)

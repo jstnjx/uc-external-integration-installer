@@ -133,7 +133,12 @@ class DeploymentJournal:
 
     def cleanup(self):
         root = self.directory.parent
-        shutil.rmtree(self.directory)
+        # Keep the journal visible until all snapshot data is removed.
+        for path in self.directory.iterdir():
+            if path != self.path:
+                _remove(path)
+        self.path.unlink()
+        self.directory.rmdir()
         _sync_dir(root)
 
 
@@ -175,6 +180,10 @@ def recover(journal, paths, lookup, restore_record, remote_verify, job, verify_r
         journal.cleanup()
         return "committed"
     if data["phase"] == "local_restored":
+        if data.get("prior_ready") and old_id and old is None:
+            raise RuntimeError("Restored container is missing")
+        if data.get("prior_ready") and old is not None and verify_restored:
+            verify_restored(old, data.get("previous"), job)
         remote_verify(data.get("baseline", []), job, rollback=True)
         journal.cleanup()
         return "rolled_back"
@@ -206,9 +215,9 @@ def recover(journal, paths, lookup, restore_record, remote_verify, job, verify_r
             if data["old_state"] == "paused":
                 old.pause()
     if data["phase"] == "snapshot_ready":
+        journal.save("local_restored")
         if data.get("prior_ready") and old is not None and verify_restored:
             verify_restored(old, data.get("previous"), job)
-        journal.save("local_restored")
         remote_verify(data.get("baseline", []), job, rollback=True)
     journal.cleanup()
     job.log("Previous deployment and persistent configuration restored")

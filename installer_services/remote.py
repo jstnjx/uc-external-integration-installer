@@ -137,3 +137,25 @@ def _driver_is_ours(
         return bool(recport) and _driver_url_port(url) == recport
     # no url in the listing → only trust an explicitly EXTERNAL type (never CUSTOM/LOCAL)
     return (d.get("driver_type") or "").upper() == "EXTERNAL"
+
+
+def driver_payload(entry: dict[str, Any], rec: dict[str, Any], profile: dict[str, Any],
+                         advertise_ip: str, port: int) -> dict[str, Any]:
+    # instance-specific driver_id/name so multiple instances register distinctly
+    driver_id = rec.get("driver_id") or entry.get("driver_id") or rec.get("id") or entry.get("id")
+    name = rec.get("label") or entry.get("name") or rec.get("name") or driver_id
+    ws_path = str(profile.get("ws_path") or "").strip()
+    if ws_path and not ws_path.startswith("/"):
+        ws_path = "/" + ws_path
+    ws_path = ws_path.rstrip("/") if ws_path not in ("", "/") else ""
+    payload: dict[str, Any] = {
+        "driver_id": driver_id,
+        "name": {"en": name},
+        "version": rec.get("version") or entry.get("version") or "1.0.0",
+        "driver_url": f"ws://{advertise_ip}:{port}{ws_path}",
+    }
+    if entry.get("description"):
+        payload["description"] = {"en": entry["description"]}
+    if entry.get("author"):
+        payload["developer"] = {"name": entry["author"]}
+    return payload

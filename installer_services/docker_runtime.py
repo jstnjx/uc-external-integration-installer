@@ -2,6 +2,12 @@
 from __future__ import annotations
 
 import threading
+import io
+import os
+import re
+import tarfile
+from pathlib import Path
+from typing import Any
 import socket
 import shutil
 import subprocess
@@ -182,3 +188,200 @@ def _verify_container_started(
     else:
         reason = "container did not remain running"
     raise RuntimeError(f"{reason} ({', '.join(details)})")
+
+
+def _container_file_text(container, path: str) -> str:
+    """Read a small text file from a created container without starting it."""
+    try:
+        stream, _ = container.get_archive(path)
+        data = b"".join(stream)
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+            member = next((m for m in archive.getmembers() if m.isfile()), None)
+            if member is None:
+                return ""
+            extracted = archive.extractfile(member)
+            return extracted.read().decode("utf-8", errors="replace") if extracted else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _image_runtime_user(image: str) -> tuple[int, int, str]:
+    """Resolve the image's configured runtime user to a numeric UID/GID.
+
+    Docker image metadata may contain a numeric user (``1000:1000``), a named
+    user (``node``), or a mixed form. Named values are resolved from the image's
+    own /etc/passwd and /etc/group files using a temporary, never-started
+    container so this also works when the image has no shell.
+    """
+    client = get_docker()
+    img = client.images.get(image)
+    user_spec = str((img.attrs.get("Config") or {}).get("User") or "").strip()
+    if not user_spec:
+        return 0, 0, "root (image default)"
+
+    user_part, sep, group_part = user_spec.partition(":")
+    passwd_text = ""
+    group_text = ""
+    temp = None
+    try:
+        temp = client.containers.create(image)
+        passwd_text = _container_file_text(temp, "/etc/passwd")
+        group_text = _container_file_text(temp, "/etc/group")
+    finally:
+        if temp is not None:
+            try:
+                temp.remove(force=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+    passwd_by_name: dict[str, tuple[int, int]] = {}
+    passwd_by_uid: dict[int, tuple[str, int]] = {}
+    for line in passwd_text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split(":")
+        if len(fields) < 4:
+            continue
+        try:
+            uid = int(fields[2])
+            gid = int(fields[3])
+        except ValueError:
+            continue
+        passwd_by_name[fields[0]] = (uid, gid)
+        passwd_by_uid[uid] = (fields[0], gid)
+
+    group_by_name: dict[str, int] = {}
+    for line in group_text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split(":")
+        if len(fields) < 3:
+            continue
+        try:
+            group_by_name[fields[0]] = int(fields[2])
+        except ValueError:
+            continue
+
+    primary_gid: int | None = None
+    if user_part.isdigit():
+        uid = int(user_part)
+        primary_gid = passwd_by_uid.get(uid, ("", uid))[1]
+    else:
+        resolved = passwd_by_name.get(user_part)
+        if resolved is None:
+            raise RuntimeError(
+                f"Image {image} runs as user '{user_part}', but that user could not "
+                "be resolved from the image's /etc/passwd file."
+            )
+        uid, primary_gid = resolved
+
+    if sep and group_part:
+        if group_part.isdigit():
+            gid = int(group_part)
+        else:
+            gid = group_by_name.get(group_part)
+            if gid is None:
+                raise RuntimeError(
+                    f"Image {image} runs as group '{group_part}', but that group could not "
+                    "be resolved from the image's /etc/group file."
+                )
+    else:
+        gid = primary_gid if primary_gid is not None else uid
+
+    return uid, gid, user_spec
+
+
+def _prepare_writable_directory(image: str, cfg: Path, job, label: str = "config") -> None:
+    """Make a bind-mounted config directory writable by the runtime process.
+
+    Images that declare a non-root Docker USER can be prepared using that exact
+    UID/GID. Some images declare no user (or explicitly use root) and then drop
+    privileges from their entrypoint. Docker metadata cannot reveal the final
+    UID in that case, so the config tree must be writable by the entrypoint-
+    managed user.
+    """
+    if cfg.is_symlink():
+        raise RuntimeError("Persistent mount root cannot be a symbolic link")
+    cfg.mkdir(parents=True, exist_ok=True)
+    uid, gid, user_spec = _image_runtime_user(image)
+    entrypoint_managed_user = uid == 0 and gid == 0
+
+    try:
+        for root, dirs, files in os.walk(cfg):
+            root_path = Path(root)
+
+            if entrypoint_managed_user:
+                # The image starts as root but may switch to an unknown UID/GID.
+                # Directory write permission is required for atomic temp files
+                # such as /config/settings.json.tmp.
+                os.chmod(root_path, 0o777)
+            else:
+                os.chown(root_path, uid, gid)
+                os.chmod(root_path, 0o750)
+
+            for name in dirs:
+                path = root_path / name
+                if path.is_symlink():
+                    if not entrypoint_managed_user:
+                        os.chown(path, uid, gid, follow_symlinks=False)
+                    continue
+                if entrypoint_managed_user:
+                    os.chmod(path, 0o777, follow_symlinks=False)
+                else:
+                    os.chown(path, uid, gid, follow_symlinks=False)
+                    os.chmod(path, 0o750, follow_symlinks=False)
+
+            for name in files:
+                path = root_path / name
+                if path.is_symlink():
+                    if not entrypoint_managed_user:
+                        os.chown(path, uid, gid, follow_symlinks=False)
+                    continue
+                if entrypoint_managed_user:
+                    os.chmod(path, 0o666, follow_symlinks=False)
+                else:
+                    os.chown(path, uid, gid, follow_symlinks=False)
+                    os.chmod(path, 0o640, follow_symlinks=False)
+
+        if entrypoint_managed_user:
+            os.chmod(cfg, 0o777)
+            job.log(
+                "Image starts as root and may drop privileges in its entrypoint; "
+                f"prepared the {label} directory for the runtime user"
+            )
+        else:
+            os.chown(cfg, uid, gid)
+            os.chmod(cfg, 0o750)
+            job.log(f"Prepared {label} directory for image user {user_spec} ({uid}:{gid})")
+    except PermissionError as exc:
+        raise RuntimeError(
+            f"Cannot prepare {cfg} for the integration container. "
+            "The installer service must have permission to update its data directory."
+        ) from exc
+
+
+def _prepare_config_directory(image: str, cfg: Path, job) -> None:
+    _prepare_writable_directory(image, cfg, job, "config")
+
+
+def prepare_runtime_volumes(runtime_dir: Path, profile: dict[str, Any], instance_id: str, image: str,
+                     job) -> dict[str, dict[str, str]]:
+    volumes: dict[str, dict[str, str]] = {}
+    mounts = profile.get("persistent_mounts") or []
+    if not isinstance(mounts, list):
+        return volumes
+    for mount in mounts:
+        if not isinstance(mount, dict):
+            continue
+        name = re.sub(r"[^a-zA-Z0-9_.-]", "-", str(mount.get("name") or "data"))
+        if name in (".", ".."):
+            raise RuntimeError("Invalid persistent mount name")
+        if (runtime_dir / instance_id).is_symlink():
+            raise RuntimeError("Persistent data root cannot be a symbolic link")
+        target = str(mount.get("target") or "").strip()
+        if not target.startswith("/"):
+            continue
+        host_path = runtime_dir / instance_id / name
+        _prepare_writable_directory(image, host_path, job, name)
+        volumes[str(host_path)] = {"bind": target, "mode": str(mount.get("mode") or "rw")}
+    return volumes

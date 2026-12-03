@@ -136,7 +136,7 @@ class RemoteConnectivity:
         with ThreadPoolExecutor(max_workers=min(8, len(remotes))) as pool:
             return list(pool.map(lambda item: self._inspect(item[0], item[1], rec), remotes))
 
-    def capture(self, previous, current, job):
+    def capture(self, previous, current, job, known_remote_ids=()):
         """Capture reachable, matching registrations before replacing the container."""
         if not previous or not previous.get("driver_id"):
             return []
@@ -176,6 +176,7 @@ class RemoteConnectivity:
                 raise RuntimeError("Native integration setup is currently running")
             return {"remote_id": rid, "driver_id": previous["driver_id"],
                     "old_url": url, "new_url": new_url,
+                    "remote_endpoint": [remote.get("scheme", "http"), remote.get("host"), remote.get("port")],
                     "state": str(driver.get("driver_state") or "UNKNOWN").upper(),
                     "version": str(driver.get("version") or ""),
                     "enabled": driver.get("enabled")}
@@ -186,6 +187,8 @@ class RemoteConnectivity:
             except RuntimeError:
                 raise
             except Exception as exc:
+                if item[0] in known_remote_ids:
+                    raise RuntimeError(f"Known registered Remote {item[0]} is unavailable; update deferred") from exc
                 job.log(f"WARNING: Remote {item[0]} baseline unavailable ({type(exc).__name__}); connectivity cannot be verified")
                 return None
 
@@ -199,6 +202,8 @@ class RemoteConnectivity:
         remote = self.remotes().get(rid)
         if remote is None:
             raise RuntimeError(f"Remote {rid} is no longer configured")
+        if row.get("remote_endpoint") and row["remote_endpoint"] != [remote.get("scheme", "http"), remote.get("host"), remote.get("port")]:
+            raise RuntimeError(f"Remote {rid}: configured endpoint changed during deployment")
         expected = row["old_url"] if rollback else row["new_url"]
         other = row["new_url"] if rollback else row["old_url"]
         driver_id = row["driver_id"]
@@ -231,7 +236,10 @@ class RemoteConnectivity:
                     response.raise_for_status()
                     patched = True
             elif row["state"] != "ACTIVE" or row.get("enabled") is False:
-                return str(driver.get("driver_state") or "UNKNOWN")
+                state = str(driver.get("driver_state") or "UNKNOWN")
+                if row["state"] == "IDLE" and row.get("enabled") is not False and state in ("ERROR", "NOT_CONFIGURED"):
+                    raise RuntimeError(f"Remote {rid}: idle registered driver regressed to {state}")
+                return state
             elif driver.get("driver_state") == "ACTIVE":
                 actual_version = str(driver.get("version") or "").lstrip("v")
                 if not expected_version or actual_version == str(expected_version).lstrip("v"):

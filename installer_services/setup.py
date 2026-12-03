@@ -44,3 +44,50 @@ def setup_metadata(request, expected_url, matches, remote, rec, driver_id):
     if not isinstance(driver, dict) or str(driver.get("driver_type") or "").upper() not in ("", "EXTERNAL") or not matches(driver, rec, expected):
         raise HTTPException(409, "The registered driver does not match this installed instance; check its registration")
     return driver
+
+class SetupService:
+    def __init__(self, request, metadata, refresh):
+        self.request = request
+        self.metadata = metadata
+        self.refresh = refresh
+
+    @staticmethod
+    def path(driver_id):
+        return "/intg/setup/" + urllib.parse.quote(driver_id, safe="")
+
+    def complete(self, data):
+        if isinstance(data, dict) and data.get("state") == "OK":
+            self.refresh("remotes", "overview")
+        return data
+
+    def describe(self, remote, rec, driver_id):
+        driver = self.metadata(remote, rec, driver_id)
+        return {"driver_id": driver_id, "name": driver.get("name"),
+                "instance_count": driver.get("instance_count"),
+                "schema": driver.get("setup_data_schema"),
+                "session": self.request(remote, "GET", self.path(driver_id), missing_ok=True)}
+
+    def start(self, remote, rec, driver_id, setup_data, reconfigure):
+        self.metadata(remote, rec, driver_id)
+        return self.complete(self.request(remote, "POST", "/intg/setup", {
+            "driver_id": driver_id, "setup_data": setup_data,
+            "reconfigure": reconfigure, "language": "en",
+        }))
+
+    def status(self, remote, driver_id):
+        return self.complete(self.request(remote, "GET", self.path(driver_id)))
+
+    def input(self, remote, rec, driver_id, input_values, confirm):
+        if (input_values is None) == (confirm is None):
+            raise HTTPException(400, "Provide exactly one setup action")
+        self.metadata(remote, rec, driver_id)
+        payload = {"input_values": input_values} if input_values is not None else {"confirm": confirm}
+        return self.complete(self.request(remote, "PUT", self.path(driver_id), payload))
+
+    def keepalive(self, remote, driver_id):
+        return self.complete(self.request(remote, "PUT", self.path(driver_id) + "/keepalive"))
+
+    def abort(self, remote, rec, driver_id):
+        self.metadata(remote, rec, driver_id)
+        self.request(remote, "DELETE", self.path(driver_id), missing_ok=True)
+        return {"ok": True}
