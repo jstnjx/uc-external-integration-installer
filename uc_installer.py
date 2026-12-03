@@ -4148,6 +4148,142 @@ def api_remotes_unregister(rid: str, driver_id: str) -> dict[str, str]:
     raise HTTPException(502, f"Remote returned {r.status_code}")
 
 
+# ---- native integration setup through the Remote Core API ------------------
+
+class IntegrationSetupStartBody(BaseModel):
+    setup_data: dict[str, str] = {}
+    reconfigure: bool = False
+
+
+class IntegrationSetupInputBody(BaseModel):
+    input_values: dict[str, str] | None = None
+    confirm: bool | None = None
+
+
+def _integration_setup_target(rid: str, instance_id: str):
+    remote = _get_remote_or_404(rid)
+    rec = load_state()["integrations"].get(instance_id)
+    if not rec:
+        raise HTTPException(404, "Instance is not installed")
+    driver_id = rec.get("driver_id")
+    if not driver_id:
+        raise HTTPException(409, "Instance has no driver ID; register it first")
+    return remote, rec, str(driver_id)
+
+
+def _integration_setup_request(remote, method, path, body=None, missing_ok=False):
+    """Call only the selected Remote. Never send its credentials to the client."""
+    try:
+        response = remote_request(remote, method, path, json_body=body, timeout=25.0)
+    except httpx.RequestError:
+        raise HTTPException(502, "Could not reach the Remote Core API")
+    if response.status_code == 404 and missing_ok:
+        return None
+    if response.status_code >= 400:
+        # Remote authentication is distinct from installer authentication.
+        if response.status_code in (401, 403):
+            raise HTTPException(502, "Remote authentication failed; check its saved PIN or API key")
+        detail = f"Remote Core API returned HTTP {response.status_code}"
+        try:
+            error = response.json()
+            if isinstance(error, dict):
+                msg = error.get("message") or error.get("detail")
+                if isinstance(msg, str):
+                    detail += ": " + msg[:500]
+        except ValueError:
+            pass
+        raise HTTPException(response.status_code if 400 <= response.status_code < 500 else 502, detail)
+    if response.status_code == 204 or not response.content:
+        return {}
+    try:
+        return response.json()
+    except ValueError:
+        raise HTTPException(502, "Invalid response from Remote Core API")
+
+
+def _integration_setup_metadata(remote, rec, driver_id):
+    path = "/intg/drivers/" + urllib.parse.quote(driver_id, safe="")
+    driver = _integration_setup_request(remote, "GET", path, missing_ok=True)
+    if driver is None:
+        raise HTTPException(409, "Register this integration on the selected Remote first")
+    advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
+    expected = build_driver_payload(entry_from_record(rec), rec, advertise, int(rec.get("port") or 0))["driver_url"] if advertise else None
+    if not isinstance(driver, dict) or str(driver.get("driver_type") or "").upper() not in ("", "EXTERNAL") or not _driver_is_ours(driver, rec, expected):
+        raise HTTPException(409, "The registered driver does not match this installed instance; check its registration")
+    return driver
+
+
+def _integration_setup_response(data):
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
+def api_integration_setup_metadata(rid: str, instance_id: str):
+    remote, rec, driver_id = _integration_setup_target(rid, instance_id)
+    driver = _integration_setup_metadata(remote, rec, driver_id)
+    path = "/intg/setup/" + urllib.parse.quote(driver_id, safe="")
+    session = _integration_setup_request(remote, "GET", path, missing_ok=True)
+    return _integration_setup_response({
+        "driver_id": driver_id,
+        "name": driver.get("name"),
+        "instance_count": driver.get("instance_count"),
+        "schema": driver.get("setup_data_schema"),
+        "session": session,
+    })
+
+
+@app.post("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
+def api_integration_setup_start(rid: str, instance_id: str, body: IntegrationSetupStartBody):
+    remote, rec, driver_id = _integration_setup_target(rid, instance_id)
+    _integration_setup_metadata(remote, rec, driver_id)
+    data = _integration_setup_request(remote, "POST", "/intg/setup", {
+        "driver_id": driver_id, "setup_data": body.setup_data,
+        "reconfigure": body.reconfigure, "language": "en",
+    })
+    if isinstance(data, dict) and data.get("state") == "OK":
+        _request_snapshots("remotes", "overview")
+    return _integration_setup_response(data)
+
+
+@app.get("/api/remotes/{rid}/instances/{instance_id}/setup/status", dependencies=[Depends(require_token)])
+def api_integration_setup_status(rid: str, instance_id: str):
+    remote, _, driver_id = _integration_setup_target(rid, instance_id)
+    data = _integration_setup_request(remote, "GET", "/intg/setup/" + urllib.parse.quote(driver_id, safe=""))
+    if isinstance(data, dict) and data.get("state") == "OK":
+        _request_snapshots("remotes", "overview")
+    return _integration_setup_response(data)
+
+
+@app.put("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
+def api_integration_setup_input(rid: str, instance_id: str, body: IntegrationSetupInputBody):
+    remote, rec, driver_id = _integration_setup_target(rid, instance_id)
+    if (body.input_values is None) == (body.confirm is None):
+        raise HTTPException(400, "Provide exactly one setup action")
+    _integration_setup_metadata(remote, rec, driver_id)
+    payload = {"input_values": body.input_values} if body.input_values is not None else {"confirm": body.confirm}
+    data = _integration_setup_request(remote, "PUT", "/intg/setup/" + urllib.parse.quote(driver_id, safe=""), payload)
+    if isinstance(data, dict) and data.get("state") == "OK":
+        _request_snapshots("remotes", "overview")
+    return _integration_setup_response(data)
+
+
+@app.put("/api/remotes/{rid}/instances/{instance_id}/setup/keepalive", dependencies=[Depends(require_token)])
+def api_integration_setup_keepalive(rid: str, instance_id: str):
+    remote, _, driver_id = _integration_setup_target(rid, instance_id)
+    data = _integration_setup_request(remote, "PUT", "/intg/setup/" + urllib.parse.quote(driver_id, safe="") + "/keepalive")
+    if isinstance(data, dict) and data.get("state") == "OK":
+        _request_snapshots("remotes", "overview")
+    return _integration_setup_response(data)
+
+
+@app.delete("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
+def api_integration_setup_abort(rid: str, instance_id: str):
+    remote, rec, driver_id = _integration_setup_target(rid, instance_id)
+    _integration_setup_metadata(remote, rec, driver_id)
+    _integration_setup_request(remote, "DELETE", "/intg/setup/" + urllib.parse.quote(driver_id, safe=""), missing_ok=True)
+    return _integration_setup_response({"ok": True})
+
+
 # ---- comprehensive health overview ------------------------------------------
 
 
