@@ -16,7 +16,7 @@
   function status(message){el('Status').textContent=message;}
   function error(message=''){const e=el('Error');e.textContent=message;e.hidden=!message;}
   function button(label, fn){next.textContent=label;next.hidden=!fn;action=fn;}
-  function lock(value){busy=value;next.disabled=value;abort.disabled=value;close.disabled=value;remote.disabled=value||active(session); for(const input of form.elements)input.disabled=value;}
+  function lock(value){busy=value;next.disabled=value;abort.disabled=value;close.disabled=value;remote.disabled=value||active(session)||!!finishCallback; for(const input of form.elements)input.disabled=value;}
   function resetForm(){form.replaceChildren();button('',null);signature='';}
   function paragraph(value){const p=document.createElement('p');p.className='integration-setup-text';p.textContent=text(value);form.appendChild(p);return p;}
   function fields(page){
@@ -73,7 +73,7 @@
   }
   function apply(data,force=false){
     if(!data||typeof data.state!=='string')throw new Error('Remote did not return setup status');
-    session=data;abort.hidden=!active(session);remote.disabled=active(session);
+    session=data;abort.hidden=!active(session);remote.disabled=active(session)||!!finishCallback;
     status(({NEW:'Preparing integration…',SETUP:'Configuring integration…',WAIT_USER_ACTION:'Your input is required.',OK:'Configuration completed successfully.',ERROR:'Configuration failed.'})[data.state]||data.state);
     if(data.setup_limit_active&&data.setup_expires_in_sec!=null)status(el('Status').textContent+' Remote battery limit: '+data.setup_expires_in_sec+' seconds remaining.');
     error(text(data.error_message)|| (data.error&&data.error!=='NONE'?String(data.error):''));
@@ -107,7 +107,7 @@
       pollErrors=0;apply(data);
     }catch(e){
       if(g!==generation||!dialog.open||busy)return;
-      if(e.status===404){session=null;abort.hidden=true;resetForm();remote.disabled=false;status('Setup session is no longer available. Its final result could not be verified.');button('Reload setup',loadMetadata);}
+      if(e.status===404){session=null;abort.hidden=true;resetForm();remote.disabled=!!finishCallback;status('Setup session is no longer available. Its final result could not be verified.');button('Reload setup',loadMetadata);}
       else {pollErrors++;error('Could not read setup status: '+e.message);if(pollErrors>=3)status('Waiting for the Remote connection…');schedule();}
     }finally{pollInFlight=false;}
   }

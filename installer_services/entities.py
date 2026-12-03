@@ -27,7 +27,8 @@ def safe_value(value):
     if isinstance(value, dict):
         return {k: safe_value(v) for k, v in value.items()
                 if not any(term in str(k).lower() for term in
-                           ("password", "token", "secret", "credential", "cookie", "authorization", "api_key", "apikey", "pin"))}
+                           ("password", "token", "secret", "credential", "cookie", "authorization", "api_key", "apikey"))
+                and str(k).lower() != "pin"}
     if isinstance(value, list):
         return [safe_value(v) for v in value]
     return value
@@ -88,7 +89,7 @@ class CoreRead:
         for instance in instances:
             iid = instance["integration_id"]
             try:
-                for e in self.pages("/intg/instances/" + quote(iid) + "/entities", {"filter": "ALL"}):
+                for e in self.pages("/intg/instances/" + quote(iid) + "/entities", {"filter": "NEW"}):
                     key = (iid, e["entity_id"])
                     if key not in rows:
                         rows[key] = {**entity_view(e), "integration_id": iid, "configured": False}
@@ -251,7 +252,14 @@ def dependency_report(core, driver_id):
             if oid:
                 object_details("/remotes/" + quote(oid), "Remote entity / button mapping", oid, obj.get("name"))
 
-    for profile in collection("/profiles", "Profile"):
+    try:
+        profiles = core.get("/profiles")
+        if not isinstance(profiles, list):
+            raise ValueError("Invalid profile collection")
+    except Exception as exc:
+        issues.append({"section": "Profile", "error": type(exc).__name__})
+        profiles = []
+    for profile in profiles:
         pid = profile.get("profile_id")
         if not pid:
             issues.append({"section": "Profile", "error": "Missing profile ID"})

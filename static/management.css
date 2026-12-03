@@ -1,5 +1,5 @@
 /* P1 management panels follow the existing dark installer design. */
-.p1-dialog { width:min(820px,calc(100vw - 32px)); max-width:820px; }
+dialog.integration-setup-dialog.p1-dialog { width:min(820px,calc(100vw - 32px)); max-width:820px; }
 .p1-dialog .dialog-body { overflow:auto; min-width:0; }
 .p1-dialog .dialog-foot { flex-wrap:wrap; }
 .p1-dialog h3,.p1-dialog h4 { margin:18px 0 8px; }

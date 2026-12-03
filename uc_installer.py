@@ -60,7 +60,7 @@ from installer_services.backup import backup_archive, restore_backup, restore_in
 from installer_services.connectivity import RemoteConnectivity, tcp_probe, websocket_probe, result as connectivity_result
 from installer_services.deployment import atomic_json, deploy, journals, recover
 from installer_services.entities import CoreRead, dependencies, command_definitions, quote, entity_view
-from installer_services.management import matrix, validate_web_ui, discover_web_ui, ReleaseNotes
+from installer_services.management import matrix, validate_web_ui, discover_web_ui, ReleaseNotes, registration_etag
 from installer_services.batch import Batch
 
 # ---------------------------------------------------------------------------
@@ -2900,14 +2900,19 @@ def api_restart(instance_id: str):
 @serialize_allocation
 def api_remove(instance_id: str, purge: bool = False, acknowledge_dependencies: bool = False):
     _ensure_instance_idle(instance_id)
-    rec = load_state()["integrations"].get(instance_id, {})
+    rec = _installed_record(instance_id)
     if rec.get("driver_id"):
         _guard_dependencies(rec["driver_id"], load_remotes().get("remotes", {}), acknowledge_dependencies)
     integration_id = rec.get("integration_id", instance_id)
-    if docker_available():
-        c = _container_for(instance_id)
-        if c is not None:
-            c.remove(force=True)
+    if not docker_available():
+        raise HTTPException(503, "Docker is not available")
+    c = _container_for(instance_id)
+    if c is not None:
+        c.reload()
+        labels = (c.attrs.get("Config") or {}).get("Labels") or {}
+        if labels.get(LABEL_MANAGED) != "managed" or labels.get(LABEL_INSTANCE, instance_id) != instance_id:
+            raise HTTPException(409, "Container is not managed by this installer")
+        c.remove(force=True)
     forget_integration(instance_id)
     if purge:
         shutil.rmtree(CONFIG_DIR / instance_id, ignore_errors=True)
@@ -3441,10 +3446,9 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
         )
     payload = build_driver_payload(entry, rec, advertise, port)
 
-    # A registration may already exist with the same driver ID but an obsolete
-    # endpoint, for example the old Home Assistant root URL instead of /ws. A
-    # plain POST returns 409 and leaves that unusable URL untouched, so replace
-    # stale EXTERNAL registrations before creating the corrected one.
+    # Never delete an existing driver to repair its endpoint: that may remove
+    # configured entities and profile references. Route conflicts to explicit
+    # non-destructive repair in the matrix.
     existing_driver: dict[str, Any] | None = None
     try:
         existing_driver = next(
@@ -3461,12 +3465,15 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
     if existing_driver is not None:
         existing_url = str(existing_driver.get("driver_url") or "")
         existing_type = str(existing_driver.get("driver_type") or "").upper()
+        if existing_type != "EXTERNAL":
+            raise HTTPException(409, "Driver ID belongs to a non-external driver")
         if existing_url == payload["driver_url"]:
             if existing_driver.get("version") != payload["version"]:
                 refresh_remote_registrations(rec, rec, entry, None, only_remote=rid)
             state = existing_driver.get("driver_state") or existing_driver.get("state")
             with _remote_drivers_lock:
                 _remote_drivers_cache.pop(rid, None)
+            _request_snapshots("remotes", "overview")
             return {
                 "ok": True,
                 "driver_id": payload["driver_id"],
@@ -3774,7 +3781,8 @@ def api_registration_matrix():
 
 
 class RegistrationRepairBody(BaseModel):
-    current_url: str | None = None
+    current_url: str | None = None  # compatibility for direct API clients
+    registration_etag: str | None = None
     repair_url: bool = False
 
 
@@ -3785,7 +3793,9 @@ def api_reconnect_integration(rid: str, instance_id: str, body: RegistrationRepa
     core, rec, driver, expected = _management_core(rid, instance_id, require_match=not body.repair_url)
     actual = driver.get("driver_url")
     if body.repair_url:
-        if not expected or actual != body.current_url:
+        matches = (body.registration_etag == registration_etag(driver) if body.registration_etag
+                   else actual == body.current_url)
+        if not expected or not matches:
             raise HTTPException(409, "Registration changed; refresh the matrix and review again")
         if not _tcp_port_accepting(int(rec["port"])):
             raise HTTPException(409, "Integration listener is not available")
@@ -3793,11 +3803,7 @@ def api_reconnect_integration(rid: str, instance_id: str, body: RegistrationRepa
         session = core.get("/intg/setup/" + quote(rec["driver_id"]), missing=True)
         if isinstance(session, dict) and session.get("state") in ("NEW", "SETUP", "WAIT_USER_ACTION"):
             raise HTTPException(409, "Integration setup is in progress")
-        if body.repair_url and actual != expected:
-            response = remote_request(core.remote, "PATCH", "/intg/drivers/" + quote(rec["driver_id"]),
-                                      json_body={"driver_url": expected}, timeout=20)
-            response.raise_for_status()
-        elif body.repair_url:
+        if body.repair_url:
             response = remote_request(core.remote, "PATCH", "/intg/drivers/" + quote(rec["driver_id"]),
                                       json_body={"driver_url": expected}, timeout=20)
             response.raise_for_status()
@@ -3975,6 +3981,12 @@ def api_create_update_batch(body: BatchUpdateBody):
         raise HTTPException(400, "Duplicate integration in update selection")
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
+    if "updates" in _snapshots:
+        meta = _cached_meta("updates")
+        if not meta.get("updated_at") or meta.get("error"):
+            raise HTTPException(409, "Update snapshot unavailable or stale; check for updates first")
+    if "registry" in _snapshots and (_snapshot_value("registry", {}) or {}).get("stale"):
+        raise HTTPException(409, "Registry information is stale; check for updates first")
     current = api_updates()
     records = load_state()["integrations"]
     selections = []
@@ -4030,7 +4042,8 @@ def api_stop_update_batch(batch_id: str):
         batch = _batches.get(batch_id)
     if batch is None:
         raise HTTPException(404, "Update batch not found")
-    batch.stop()
+    if batch.parent.status == "running":
+        batch.stop()
     return batch.view()
 
 
@@ -4244,7 +4257,10 @@ def api_registration_preflight(rid: str, instance_id: str) -> dict[str, Any]:
     same_url = next((d for d in drivers if d.get("driver_url") == payload["driver_url"]), None)
     if same_id:
         same_id_url = str(same_id.get("driver_url") or "")
-        if same_id_url and same_id_url != payload["driver_url"]:
+        if str(same_id.get("driver_type") or "").upper() not in ("", "EXTERNAL"):
+            issues.append({"code": "driver_id_conflict", "severity": "error",
+                           "message": "Driver ID belongs to a non-external driver"})
+        elif same_id_url != payload["driver_url"]:
             issues.append({
                 "code": "driver_url_stale",
                 "severity": "error",

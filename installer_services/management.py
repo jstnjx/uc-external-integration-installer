@@ -1,6 +1,8 @@
 """Registration matrix, safe HTTP UI discovery and GitHub release information."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import threading
@@ -9,6 +11,27 @@ import urllib.parse
 from pathlib import Path
 
 import httpx
+
+
+def registration_etag(driver):
+    data = [driver.get("driver_id"), driver.get("driver_type"), driver.get("driver_url")]
+    return hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
+
+
+def public_driver_url(url):
+    if not url:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+        host = parsed.hostname
+        if not host:
+            return "(invalid endpoint)"
+        if ":" in host:
+            host = "[" + host + "]"
+        port = ":" + str(parsed.port) if parsed.port else ""
+        return urllib.parse.urlunsplit((parsed.scheme, host + port, parsed.path, "", ""))
+    except ValueError:
+        return "(invalid endpoint)"
 
 
 def matrix(records, remotes, snapshot, identity, expected_url):
@@ -29,7 +52,7 @@ def matrix(records, remotes, snapshot, identity, expected_url):
                 actual = driver.get("driver_url")
                 external = str(driver.get("driver_type") or "").upper() == "EXTERNAL"
                 cell.update({"driver_state": driver.get("driver_state"), "version": driver.get("version"),
-                             "driver_url": actual, "external": external,
+                             "driver_url": public_driver_url(actual), "registration_etag": registration_etag(driver), "external": external,
                              "url_mismatch": bool(expected and actual != expected),
                              "version_mismatch": bool(driver.get("version") and rec.get("version") not in (None, "", "latest")
                                                       and str(driver["version"]).lstrip("v") != str(rec["version"]).lstrip("v")),

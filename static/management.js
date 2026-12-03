@@ -11,7 +11,6 @@
   const pill=(text,status)=>el('span',text,'state-pill '+(['connected','success','configured','ok'].includes(status)?'good':['error','conflict','failed'].includes(status)?'bad':'warn'));
   const nameOf=id=>INSTALLED.find(i=>i.id===id)?.label||INSTALLED.find(i=>i.id===id)?.name||id;
   const remoteName=id=>(REMOTES.remotes||[]).find(r=>r.id===id)?.name||id;
-  const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   function modal(title,subtitle=''){
     const d=el('dialog',null,'dialog integration-setup-dialog p1-dialog');
     d.setAttribute('aria-label',title);
@@ -34,8 +33,12 @@
     row.append(box,el('span',text));body.append(row);return box;
   }
   function selectOptions(select,rows,selected){
-    select.replaceChildren(...rows.map(row=>{const option=el('option',row.label);option.value=row.value;return option;}));
-    if(rows.some(row=>row.value===selected))select.value=selected;
+    const signature=JSON.stringify(rows);
+    if(select.dataset.p1Options!==signature){
+      select.dataset.p1Options=signature;
+      select.replaceChildren(...rows.map(row=>{const option=el('option',row.label);option.value=row.value;return option;}));
+    }
+    if(rows.some(row=>row.value===selected)&&select.value!==selected)select.value=selected;
   }
   function externalLink(url,title){
     const link=el('a',title,'btn btn-line btn-sm');link.href=url;link.target='_blank';link.rel='noopener noreferrer';return link;
@@ -90,7 +93,7 @@
           add('Register',()=>matrixRegister(row,cell),'primary');
         }else if(cell.registered&&cell.external){
           if(cell.url_mismatch){
-            add('Repair URL',()=>matrixRepair(row,cell,true));
+            if(cell.expected_url)add('Repair URL',()=>matrixRepair(row,cell,true));
           }else if(cell.status!=='unknown'){
             add('Configure',()=>openIntegrationSetup(row.instance_id,cell.remote_id));
             if(cell.status!=='setup_required')add('Reconnect',()=>matrixRepair(row,cell,false));
@@ -248,7 +251,7 @@
     const box=$id('entityRows');box.replaceChildren();
     if(!rows.length){box.append(paragraph('No matching entities.'));return;}
     for(const item of rows){
-      const row=btn('','', 'line');row.className='p1-entity-row';
+      const row=el('button',null,'p1-entity-row');row.type='button';
       row.onclick=()=>openEntity(item);
       const text=el('div');text.append(el('strong',label(item.name)||item.entity_id),paragraph(item.entity_id,'hint mono'),paragraph(item.entity_type+' · '+(item.area||item.integration_id)));
       row.append(text,pill(item.configured?'Configured':'Available',item.configured?'configured':'available'));
@@ -414,7 +417,7 @@
   async function loadBatches(){
     if(batchPolling)return;batchPolling=true;
     try{const data=await api('/api/update-batches');batchRows=data.batches||[];renderBatches();}
-    catch(error){if(TAB==='updates'&&batchRows.some(b=>b.status==='running'))$id('batchProgress').prepend(paragraph('Batch status unavailable: '+error.message,'p1-warning'));}
+    catch(error){if(TAB==='updates'&&batchRows.some(b=>b.status==='running')){const box=$id('batchProgress');let warning=box.querySelector('.p1-batch-error');if(!warning){warning=paragraph('','p1-warning p1-batch-error');box.prepend(warning);}warning.textContent='Batch status unavailable: '+error.message;}}
     finally{batchPolling=false;}
   }
   function renderBatches(){
