@@ -26,7 +26,7 @@
 <div class="stat"><span class="led" id="ledDocker"></span> docker</div>
 <div class="stat"><span class="led" id="ledReg"></span> <span id="regInfo">registry</span></div>
 <button class="stat updbtn" id="updBtn" onclick="openUpdate()" title="Software updates">
-<span class="led" id="ledUpd"></span> <span id="updInfo">build …</span>
+<span class="led" id="ledUpd"></span><span id="updInfo">build …</span><span id="updAvailable" hidden>· update</span>
 </button>
 <div class="stat" id="lockStat" style="display:none"><span class="led warn"></span> locked</div>
 </div>
@@ -504,7 +504,7 @@
 <button class="back-to-top" id="backToTop" type="button" aria-label="Back to top" title="Back to top" onclick="scrollToTop()"><span class="material-symbols-outlined" aria-hidden="true">arrow_upward</span></button>
 <div id="toasts"></div>
 <script src="/static/api.js?v=5.9.3-registry-preview"></script>
-<script src="/static/app.js?v=ui5"></script>
+<script src="/static/app.js?v=ui7"></script>
 <script src="/static/ui.js?v=1"></script><script src="/static/navigation.js?v=ui2"></script>
 <script src="/static/dialogs.js?v=ui5"></script>
 <script src="/static/logs.js?v=5.9.3-registry-preview"></script>
@@ -526,7 +526,7 @@
 <script src="/static/install-wizard.js?v=ui5"></script>
 <link rel="stylesheet" href="/static/operations-p2.css?v=1">
 <script src="/static/operations-p2.js?v=ui7"></script>
-<link rel="stylesheet" href="/static/roadmap.css?v=ui6">
+<link rel="stylesheet" href="/static/roadmap.css?v=ui7">
 <script src="/static/roadmap.js?v=ui5"></script>
 </body>
 </html>

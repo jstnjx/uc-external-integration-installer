@@ -6,7 +6,17 @@ main section,.dialog-body,.workspace-view>.body{overflow-wrap:anywhere}
 button,input,select,textarea{font-family:var(--sans)}
 .btn,.tab,.nav-action{max-width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
 .btn{justify-content:center;text-align:center}
-.header-actions{flex-wrap:wrap;justify-content:flex-end;min-width:0;overflow:visible}
+.header-actions{flex-wrap:nowrap;justify-content:flex-end;min-width:0;overflow:visible;flex-shrink:0}
+.header-actions .nav-action{white-space:nowrap;flex-shrink:0;overflow-wrap:normal}
+.header-health{min-width:0;flex:0 1 auto}
+.header-health .stat:not(.updbtn){flex:none;white-space:nowrap}
+.header-health .updbtn{flex:0 1 auto;min-width:0;max-width:210px;white-space:nowrap;overflow:hidden}
+#updInfo{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#updAvailable{flex:none;white-space:nowrap}
+@media(min-width:1181px) and (max-width:1350px){
+  .header-actions .nav-action b{display:none}
+  .header-actions .nav-action{width:38px;justify-content:center;padding:0;border-color:var(--line);background:var(--card)}
+}
 .bar-inner .brand{min-width:0}
 .brand h1{overflow-wrap:anywhere}
 .workspace-nav{align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px}

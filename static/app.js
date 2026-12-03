@@ -965,11 +965,17 @@ function installedRefLabel(current) {
 function renderUpdIndicator() {
   if (!UPD) return;
   const label = installedRefLabel(UPD.current);
-  $('updInfo').textContent = label + (UPD.update_available ? ' · update' : '');
-  $('updBtn').classList.toggle('available', !!UPD.update_available);
+  $('updInfo').textContent = label;
+  $('updAvailable').hidden = !UPD.update_available;
+  const button = $('updBtn');
+  button.classList.toggle('available', !!UPD.update_available);
+  const description = 'Software updates: ' + label + (UPD.update_available ? ' · update available' : '');
+  button.title = description;
+  button.setAttribute('aria-label', description);
 }
 async function checkUpdate() {
   $('updInfo').textContent = 'checking…';
+  $('updAvailable').hidden = true;
   try { await requestBackendRefresh('self_update',60000); }
   catch(e) { toast(e.message,'bad'); }
   populateUpdate();

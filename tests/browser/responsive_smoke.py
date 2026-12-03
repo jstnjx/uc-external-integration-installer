@@ -53,6 +53,22 @@ def main():
             page.route("**/api/**",ResponsiveFixture().handle)
             page.goto(f"http://127.0.0.1:{server.server_port}/")
             page.wait_for_function("typeof openCommandPalette==='function' && INSTALLED.length===1")
+            # A long branch/ref must never wrap the update indicator or nav actions.
+            for width in (1440, 1366, 1280, 1181):
+                page.set_viewport_size({"width":width,"height":820})
+                for available in (False, True):
+                    page.evaluate("""available => {
+                        UPD = {current:{ref_type:'branch',ref:'feature/'+'registry-update-ui-overhaul-'.repeat(10)},update_available:available};
+                        renderUpdIndicator();
+                    }""",available)
+                    button=page.locator("#updBtn")
+                    expect(button).to_be_visible()
+                    assert button.evaluate("e => getComputedStyle(e).whiteSpace==='nowrap'")
+                    assert page.locator("#updInfo").evaluate("e => e.scrollWidth > e.clientWidth && getComputedStyle(e).textOverflow==='ellipsis'")
+                    assert page.locator("#updAvailable").is_visible() == available
+                    assert "registry-update-ui-overhaul-" in button.get_attribute("title")
+                    assert page.locator(".header-actions").evaluate("e => new Set([...e.children].map(c=>Math.round(c.getBoundingClientRect().top))).size===1")
+                    check_page(page,f"update indicator/{width}/{available}")
             # Verify layout at common desktop/tablet/mobile widths without masking
             # overflow with overflow-x:hidden on the page root.
             for width in (1440,1024,768,390,320):
