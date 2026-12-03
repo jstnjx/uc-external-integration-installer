@@ -39,7 +39,7 @@ jobs:
 
   docker-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -52,10 +52,15 @@ jobs:
       - name: Test real Docker replacement and configuration rollback
         run: |
           sudo env UC_INSTALLER_DATA=/tmp/uc-installer-docker-test UC_INSTALLER_DISABLE_BACKGROUND=1 UC_INSTALLER_DOCKER_SMOKE=1 "$(command -v python)" -m unittest discover -s tests -p test_docker_smoke.py -v
+      - name: Test real bridge runtime and encrypted portable recovery
+        run: |
+          sudo env UC_INSTALLER_DATA=/tmp/uc-installer-docker-p2 UC_INSTALLER_DISABLE_BACKGROUND=1 UC_INSTALLER_DOCKER_SMOKE=1 "$(command -v python)" -m unittest discover -s tests -p test_p2_docker.py -v
       - name: Remove smoke-test containers
         if: always()
         run: |
           ids="$(docker ps -aq --filter label=uc.integration.id=uc-ci-smoke)"
+          if [ -n "$ids" ]; then docker rm -f $ids; fi
+          ids="$(docker ps -aq --filter label=uc.integration.id=uc-ci-smoke-p2)"
           if [ -n "$ids" ]; then docker rm -f $ids; fi
 
   browser-p1:

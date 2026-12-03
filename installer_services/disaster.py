@@ -100,7 +100,7 @@ def private_dir(path):
 def backup_files(root):
     root = private_dir(root)
     return sorted((p for p in root.iterdir() if FILENAME.fullmatch(p.name)
-                   and not p.is_symlink() and p.is_file()), key=lambda p:p.name, reverse=True)
+                   and not p.is_symlink() and p.is_file()), key=lambda p:(p.stat().st_mtime_ns,p.name), reverse=True)
 
 
 def backup_path(root, filename):

@@ -50,7 +50,7 @@ class MonitoringTests(TempTest):
         self.assertIsNone(result["series"]["a"][0]["net_tx"])
         self.assertEqual(result["series"]["b"], [])
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        fresh.sample(records, stats, now=90000)
+        fresh.sample(records, stats, now=90100)
         with fresh.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM metrics").fetchone()[0], 1)
 

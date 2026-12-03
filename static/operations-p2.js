@@ -115,7 +115,7 @@
       const valid=rows.filter(r=>typeof r[field]==='number'),latest=valid.at(-1),lastState=rows.at(-1);
       if(valid.length===1)add('circle',{cx:sx(latest.ts),cy:sy(latest[field]),r:4,fill:color});
       const key=el('span');const marker=el('i');marker.style.background=color;key.append(marker,document.createTextNode(item.name));legend.append(key);
-      const card=el('article',null,'p2-section');card.append(el('h4',item.name),p('Latest: '+formatMetric(field,latest?.[field])),p('Health: '+(lastState?.health||'unknown')+' · '+(lastState?.status||'no samples')),p('Unhealthy samples: '+rows.reduce((n,r)=>n+(r.unhealthy_samples||0),0)),btn('Recovery policy',()=>openRecoveryPolicy(item.id)));summary.append(card);
+      const card=el('article',null,'p2-section');card.append(el('h4',item.name),p('Latest: '+formatMetric(field,latest?.[field])),p('Health: '+(lastState?.health||'unknown')+' · '+(lastState?.status||'no samples')),p('Non-running or unhealthy samples: '+rows.reduce((n,r)=>n+(r.unhealthy_samples||0),0)),btn('Recovery policy',()=>openRecoveryPolicy(item.id)));summary.append(card);
     });
   }
   E('metricsHours').onchange=loadMetrics;E('metricsField').onchange=renderChart;

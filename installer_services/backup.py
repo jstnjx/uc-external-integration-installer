@@ -47,6 +47,7 @@ def restore_instance_backup(data, destinations: dict[str, Path], replace=False):
     with tarfile.open(fileobj=source, mode="r:*") as tar:
         selected = {section: [] for section in destinations}
         roots = set()
+        present = set()
         for member in tar.getmembers():
             path = PurePosixPath(member.name)
             parts = path.parts
@@ -56,6 +57,7 @@ def restore_instance_backup(data, destinations: dict[str, Path], replace=False):
                 continue
             root, section = parts[:2]
             roots.add(root)
+            present.add(section)
             if len(parts) == 2:
                 continue
             item = copy.copy(member)
@@ -71,6 +73,8 @@ def restore_instance_backup(data, destinations: dict[str, Path], replace=False):
         # Hard links must follow their source file; resolve relative targets
         # through tarfile's safe filter and never follow a link outside dest.
         for section, members in selected.items():
+            if section not in present:
+                continue  # older partial backups must not erase absent sections
             dest = destinations[section]
             if dest.is_symlink():
                 raise ValueError("Persistent data root cannot be a symbolic link")

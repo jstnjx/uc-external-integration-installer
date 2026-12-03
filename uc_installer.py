@@ -2963,10 +2963,9 @@ def api_job(job_id: str) -> dict[str, Any]:
 def _lifecycle(instance_id: str, action: str) -> dict[str, str]:
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
-    c = _container_for(instance_id)
-    if c is None:
-        raise HTTPException(404, "Container not found")
     _ensure_instance_idle(instance_id)
+    _installed_record(instance_id)
+    c = _owned_container(instance_id)
     getattr(c, action)()
     HISTORY.suspend(instance_id, action == "stop")
     _request_snapshots("runtime", "stats", "overview")

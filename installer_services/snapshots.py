@@ -24,7 +24,7 @@ def instance_root(root, iid):
 def list_snapshots(root, iid):
     directory = instance_root(root, iid)
     return sorted((p for p in directory.iterdir() if SNAPSHOT.fullmatch(p.name)
-                   and p.is_file() and not p.is_symlink()), key=lambda p:p.name, reverse=True)
+                   and p.is_file() and not p.is_symlink()), key=lambda p:(p.stat().st_mtime_ns,p.name), reverse=True)
 
 
 def snapshot_path(root, iid, filename):
