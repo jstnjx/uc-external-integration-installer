@@ -88,6 +88,17 @@ class P2Fixture(Fixture):
         elif path == "/api/backups":
             response = {"schedule": self.schedule, "destination": self.destination, "files": [],
                         "recovery_required": False, "restored_instances": {}}
+        elif path == "/api/backups/view/open":
+            response = {"ticket": "test-view", "name": "test.ucbackup", "expires_in": 900,
+                        "folder": "", "offset": 0, "total": 1,
+                        "entries": [{"name": "config", "path": "config", "kind": "folder", "size": 0}]}
+        elif path == "/api/backups/view/list":
+            response = {"folder": "config", "offset": 0, "total": 1,
+                        "entries": [{"name": "settings.json", "path": "config/settings.json", "kind": "file", "size": 12}]}
+        elif path == "/api/backups/view/preview":
+            response = {"path": "config/settings.json", "content": '{"old":true}'}
+        elif path == "/api/backups/view/close":
+            response = {"closed": True}
         elif path == "/api/backups/schedule":
             self.schedule = {k:v for k,v in data.items() if k != "passphrase"} | {"passphrase_set": True}
             response = self.schedule
@@ -198,6 +209,18 @@ def main():
 
             page.locator("#tabBackupsBtn").click()
             expect(page.locator("#backupScheduleSummary")).to_contain_text("Schedule disabled")
+            page.get_by_role("button", name="Browse backup file").click()
+            d=dialog()
+            d.get_by_label("Encrypted backup archive").set_input_files({"name":"test.ucbackup","mimeType":"application/octet-stream","buffer":b"test"})
+            d.get_by_label("Backup passphrase", exact=True).fill("browser-test-backup")
+            d.get_by_role("button", name="Unlock backup").click()
+            d.locator(".backup-view-entry").filter(has_text="config").click()
+            d.locator(".backup-view-entry").filter(has_text="settings.json").click()
+            expect(d.locator(".backup-view-code")).to_have_text('{\n  "old": true\n}')
+            d.get_by_role("button", name="Lock backup").click()
+            expect(d.locator(".backup-view-code")).to_have_count(0)
+            expect(d.get_by_role("button", name="Unlock backup")).to_be_visible()
+            d.get_by_role("button", name="Close", exact=True).click()
             page.get_by_role("button", name="Schedule", exact=True).click()
             d=dialog()
             d.get_by_text("Enable automatic encrypted backups", exact=True).click()

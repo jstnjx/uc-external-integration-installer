@@ -53,7 +53,7 @@ class BackupView:
                 parts = path.parts
                 normalized = path.as_posix()
                 if (not parts or path.is_absolute() or ".." in parts or "\\" in member.name
-                        or any(ord(c) < 32 or ord(c) == 127 for c in member.name)
+                        or any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in member.name)
                         or normalized in seen or len(normalized) > 4096 or len(parts) > 128):
                     raise ValueError("Unsafe or duplicate archive path")
                 root = parts[0]

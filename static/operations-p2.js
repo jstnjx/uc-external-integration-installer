@@ -347,10 +347,12 @@
     }
     function lock(message){
       generation++;clearTimeout(timer);const old=ticket;ticket='';closeTicket(old);
-      password.value='';content.replaceChildren();form.hidden=false;unlock.disabled=false;
+      password.value='';content.replaceChildren();form.hidden=false;unlock.disabled=false;lockBtn.hidden=true;
       feedback.textContent=message||'Backup locked.';
     }
-    m.d.addEventListener('close',()=>{lock();password.value='';},{once:true});
+    const onPageHide=()=>{closeTicket(ticket);ticket='';};
+    window.addEventListener('pagehide',onPageHide);
+    m.d.addEventListener('close',()=>{lock();window.removeEventListener('pagehide',onPageHide);password.value='';},{once:true});
     const lockBtn=btn('Lock backup',()=>lock());lockBtn.hidden=true;m.foot.prepend(lockBtn);
     const status=el('div',null,'backup-view-toolbar'), list=el('div',null,'backup-view-list'), preview=el('div',null,'backup-view-preview');
     const crumb=el('strong','/'), search=el('input');search.type='search';search.placeholder='Filter this folder';search.setAttribute('aria-label','Filter backup entries');

@@ -116,6 +116,64 @@ class P2ApiTests(unittest.TestCase):
         self.assertEqual(result.status_code, 409)
         self.assertEqual(app.JOBS, {})
 
+    def test_backup_viewer_is_read_only_and_authenticates(self):
+        import io
+        import tarfile
+        from installer_services.disaster import encrypt_archive
+        from installer_services.backup_viewer import BackupViews
+
+        root = app.DATA_DIR
+        source = root / "payload.tar.gz"
+        archive = root / "backup.ucbackup"
+        with tarfile.open(source, "w:gz") as tar:
+            for name, value in [("manifest.json", b'{"format":1}'),
+                                ("state.json", b'{"integrations":{}}'),
+                                ("config/a/settings.json", b'{"secret":"value"}')]:
+                member = tarfile.TarInfo(name)
+                member.size = len(value)
+                tar.addfile(member, io.BytesIO(value))
+            link = tarfile.TarInfo("config/a/link")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "/etc/passwd"
+            tar.addfile(link)
+        encrypt_archive(source, archive, "test-backup-secret")
+        encrypted = archive.read_bytes()
+        views = BackupViews()
+        self.addCleanup(lambda: [views.expire(ticket) for ticket in list(views.rows)])
+        with patch.object(app, "_backup_views", views):
+            def unlock(password, auth):
+                return self.client.post("/api/backups/view/open", headers=auth,
+                    files={"file": ("backup.ucbackup", encrypted)},
+                    data={"passphrase": password})
+            self.assertEqual(unlock("test-backup-secret", {}).status_code, 401)
+            self.assertEqual(unlock("wrong-password-123", self.auth).status_code, 400)
+            self.assertFalse(views.rows)
+            result = unlock("test-backup-secret", self.auth)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.headers["cache-control"], "no-store")
+            ticket = result.json()["ticket"]
+            auth = self.auth | {"X-Backup-View": ticket}
+            self.assertNotIn("secret", result.text)
+            self.assertEqual(self.client.post("/api/backups/view/list", headers=self.auth,
+                                             json={}).status_code, 410)
+            listing = self.client.post("/api/backups/view/list", headers=auth,
+                                       json={"folder": "config/a"}).json()
+            self.assertEqual({row["name"] for row in listing["entries"]}, {"settings.json", "link"})
+            preview = self.client.post("/api/backups/view/preview", headers=auth,
+                                       json={"path": "config/a/settings.json"})
+            self.assertEqual(preview.json()["content"], '{"secret":"value"}')
+            self.assertEqual(self.client.post("/api/backups/view/download", headers=auth,
+                             json={"path": "config/a/settings.json"}).content, b'{"secret":"value"}')
+            for path in ("config/a/link", "../../etc/passwd"):
+                self.assertEqual(self.client.post("/api/backups/view/preview", headers=auth,
+                                                 json={"path": path}).status_code, 404)
+            self.assertEqual(self.client.post("/api/backups/view/close", headers=auth).status_code, 200)
+            self.assertFalse(views.rows)
+            self.assertEqual(self.client.post("/api/backups/view/list", headers=auth,
+                                             json={}).status_code, 410)
+            self.assertEqual((app.CONFIG_DIR / "a" / "settings.json").read_text(), "{}")
+            self.assertEqual(app.JOBS, {})
+
     def test_backup_freeze_blocks_mutating_operations(self):
         app.BACKUP_FREEZE_FILE.write_text("[]")
         r = self.client.put("/api/backups/schedule", headers=self.auth,
