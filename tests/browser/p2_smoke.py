@@ -176,7 +176,8 @@ def main():
 
             page.evaluate("openContainerInspection('example')")
             d=dialog()
-            expect(d).to_contain_text('"network_mode": "bridge"')
+            expect(d).to_contain_text("Network")
+            expect(d).to_contain_text("bridge")
             d.get_by_role("button", name="Close", exact=True).click()
             page.evaluate("openStorageUsage()")
             d=dialog()

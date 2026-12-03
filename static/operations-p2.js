@@ -256,7 +256,7 @@
       if(data.disk.total){const bar=el('progress');bar.max=data.disk.total;bar.value=Math.max(0,data.disk.total-data.disk.free);bar.setAttribute('aria-label','Disk space used');disk.append(bar);}
       m.body.append(p('Image and source sizes may be shared by multiple instances; do not sum them as physical disk consumption.'));
       for(const row of data.instances.filter(x=>!id||x.id===id)){
-        const box=section(m.body,row.name);appendValues(box,[['Image',bytes(row.image_bytes)],['Source',bytes(row.source_bytes)],['Configuration',bytes(row.config_bytes)],['Runtime data',bytes(row.runtime_bytes)],['File history',bytes(row.file_history_bytes)],['Deployment snapshots',bytes(row.snapshot_bytes)]]);
+        const box=section(m.body,row.name);appendValues(box,[['Image',bytes(row.image_bytes)],['Source',bytes(row.source_bytes)],['Configuration',bytes(row.config_bytes)],['Runtime data',bytes(row.runtime_bytes)],['File history',bytes(row.file_history_bytes)],['Retained deployment snapshots',bytes(row.snapshot_bytes)]]);
       }
     }catch(error){status.textContent=error.message;}
   };
