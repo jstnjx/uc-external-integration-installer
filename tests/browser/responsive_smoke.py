@@ -89,7 +89,7 @@ def main():
                     check_page(page,f"{name}/{width}")
                     dialog.get_by_role("button",name="Close",exact=True).click()
                 # Original native confirmations must remain reachable above another dialog.
-                page.evaluate("openSupportBundle('example');uiConfirm({title:'Confirmation',message:'Test'})")
+                page.evaluate("() => { openSupportBundle('example'); void uiConfirm({title:'Confirmation',message:'Test'}); }")
                 expect(page.locator("#dialogBack")).to_be_visible()
                 check_page(page,f"stacked confirmation/{width}")
                 page.locator("#dialogCancel").click()
