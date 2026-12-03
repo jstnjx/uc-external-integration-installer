@@ -496,6 +496,14 @@ def load_remotes() -> dict[str, Any]:
     return {"remotes": {}, "active": None}
 
 
+def _get_remote_or_404(rid: str) -> dict[str, Any]:
+    """Load a configured remote, retaining credentials for server-side requests."""
+    remote = load_remotes()["remotes"].get(rid)
+    if remote is None:
+        raise HTTPException(404, "Unknown remote")
+    return remote
+
+
 def save_remotes(data: dict[str, Any]) -> None:
     tmp = REMOTES_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2))
@@ -4320,7 +4328,7 @@ def api_registration_preflight(rid: str, instance_id: str) -> dict[str, Any]:
     reachable = True
     drivers: list[dict[str, Any]] = []
     try:
-        drivers = remote_all_drivers(remote)
+        drivers = remote_all_drivers(remote, strict=True)
     except Exception as exc:
         reachable = False
         issues.append({"code": "remote_unreachable", "severity": "error", "message": f"Remote unreachable: {exc}"})
