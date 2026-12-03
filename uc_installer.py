@@ -1104,7 +1104,7 @@ def reconcile_state() -> None:
     except Exception:  # noqa: BLE001
         return
     state = load_state()
-    changed = False
+    adopted = []
     for c in containers:
         instance_id = c.name
         if re.search(r"-rollback-[a-f0-9]{12}$", instance_id):
@@ -1122,23 +1122,44 @@ def reconcile_state() -> None:
         except ValueError:
             port = 0
         name = labels.get(LABEL_NAME, integration_id)
-        image = (c.image.tags or [""])[0] if c.image else ""
+        # The container inspection remains available even when Docker can no
+        # longer inspect its image (for example after forced image removal).
+        # Never resolve a mutable tag as a substitute for the original ID.
+        from docker.errors import ImageNotFound
+
+        image_id = c.attrs.get("Image") or ""
+        image = (c.attrs.get("Config") or {}).get("Image") or image_id
+        image_missing = False
+        try:
+            image_obj = c.image
+            if image_obj is not None:
+                image_id = image_obj.id or image_id
+                image = (image_obj.tags or [image_id or image])[0]
+        except ImageNotFound:
+            image_missing = True
         state["integrations"][instance_id] = {
             "instance_id": instance_id, "id": instance_id, "integration_id": integration_id,
             "instance": ordinal, "name": name, "label": instance_label(name, ordinal),
             "driver_id": instance_driver_id(
                 entry_base_driver_id(find_integration(integration_id) or {"id": integration_id}), ordinal),
             "repository": (find_integration(integration_id) or {}).get("repository", ""),
-            "image": image, "source": labels.get(LABEL_SOURCE, "unknown"), "port": port,
+            "image": image, "image_id": image_id,
+            "source": labels.get(LABEL_SOURCE, "unknown"), "port": port,
             "env": {}, "entrypoint": "", "version": "latest", "stack": None,
             "installed_at": datetime.now(timezone.utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "adopted": True,
         }
-        changed = True
-        record_event("state", instance_id, f"Adopted orphaned container '{instance_id}'")
-    if changed:
+        adopted.append((instance_id, image_missing))
+    if adopted:
         save_state(state)
+        for instance_id, image_missing in adopted:
+            if image_missing:
+                record_event("error", instance_id,
+                             f"Adopted orphaned container '{instance_id}', but its Docker image is missing; "
+                             "inspect the instance before rebuilding")
+            else:
+                record_event("state", instance_id, f"Adopted orphaned container '{instance_id}'")
 
 
 # ---- source build helpers --------------------------------------------------
