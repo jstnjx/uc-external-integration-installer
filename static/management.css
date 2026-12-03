@@ -1,0 +1,49 @@
+/* P1 management panels follow the existing dark installer design. */
+.p1-dialog { width:min(820px,calc(100vw - 32px)); max-width:820px; }
+.p1-dialog .dialog-body { overflow:auto; min-width:0; }
+.p1-dialog .dialog-foot { flex-wrap:wrap; }
+.p1-dialog h3,.p1-dialog h4 { margin:18px 0 8px; }
+.p1-dialog p { margin:7px 0; overflow-wrap:anywhere; }
+.p1-choice { display:flex; align-items:flex-start; gap:9px; margin:10px 0; color:var(--body); }
+.p1-choice input[type=checkbox],.p1-batch-select input { width:auto; flex-shrink:0; margin-top:4px; accent-color:var(--yellow); }
+.p1-field { display:flex; flex-direction:column; gap:5px; margin:12px 0; }
+.p1-field input,.p1-field textarea,.p1-field select { width:100%; min-width:0; }
+.p1-warning { color:var(--amber); white-space:pre-wrap; }
+.p1-actions { display:flex; gap:5px; flex-wrap:wrap; margin-top:9px; }
+.p1-reference { padding:9px 0; border-top:1px solid var(--line); overflow-wrap:anywhere; }
+.p1-reference p { margin:3px 0; }
+.p1-report-section { padding:12px; margin:10px 0; background:var(--soft); border:1px solid var(--line); border-radius:var(--r-md); }
+.p1-matrix { overflow:auto; max-width:100%; border:1px solid var(--line); border-radius:var(--r-lg); }
+.p1-matrix-table { width:100%; border-collapse:separate; border-spacing:0; min-width:600px; }
+.p1-matrix-table th,.p1-matrix-table td { min-width:180px; padding:13px; vertical-align:top; text-align:left; border-bottom:1px solid var(--line); border-right:1px solid var(--line); }
+.p1-matrix-table th:first-child { position:sticky; left:0; z-index:1; background:var(--card); min-width:175px; max-width:240px; overflow-wrap:anywhere; }
+.p1-matrix-table thead th { background:var(--card); }
+.p1-matrix-table tr:last-child td,.p1-matrix-table tr:last-child th { border-bottom:none; }
+.p1-matrix-table p { margin:4px 0; }
+.p1-matrix-table .state-pill { margin:3px 0; }
+.p1-entity-selectors { flex-wrap:wrap; }
+.p1-entity-layout { display:grid; grid-template-columns:minmax(260px,1fr) minmax(320px,1.3fr); gap:14px; align-items:start; margin-top:12px; }
+.p1-entity-row { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; text-align:left; width:100%; background:var(--card); border:1px solid var(--line); border-radius:var(--r-md); color:var(--ink); padding:12px; cursor:pointer; }
+.p1-entity-row.selected { border-color:var(--yellow); }
+.p1-entity-row>div { min-width:0; overflow-wrap:anywhere; }
+.p1-entity-row p { margin:3px 0; }
+.p1-entity-row .state-pill { flex-shrink:0; }
+.p1-entity-detail { background:var(--card); border:1px solid var(--line); padding:16px; border-radius:var(--r-lg); min-width:0; overflow-wrap:anywhere; }
+.p1-entity-detail h4 { margin:16px 0 6px; }
+.p1-log,.p1-release-text { font-family:var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; background:var(--canvas); border:1px solid var(--line); padding:12px; border-radius:var(--r-md); max-height:320px; overflow:auto; }
+.p1-release-text { font-family:var(--sans); max-height:55vh; }
+.p1-web-frame { width:100%; height:min(65vh,700px); background:#fff; border:1px solid var(--line); border-radius:var(--r-sm); }
+.p1-batch-toolbar,.p1-batch-header { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 0; }
+.p1-batch-toolbar strong,.p1-batch-header strong { margin-right:auto; }
+.p1-batch-select { display:flex; align-items:center; gap:5px; font-size:12px; }
+.p1-batch-card { margin:10px 0; padding:12px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--soft); }
+.p1-batch-item { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; border-top:1px solid var(--line); gap:8px; padding:8px 0; }
+.p1-batch-item p { margin:3px 0; }
+.p1-batch-item progress { width:100%; accent-color:var(--yellow); }
+.p1-steps { display:flex; gap:5px; flex-wrap:wrap; margin-bottom:16px; }
+.p1-step { background:var(--soft); border:1px solid var(--line); color:var(--muted); padding:4px 9px; border-radius:var(--pill); font-size:12px; }
+.p1-step.current { color:var(--yellow); border-color:var(--yellow); }
+.p1-step.completed { color:var(--emerald); }
+#iwContent progress { width:100%; accent-color:var(--yellow); }
+.workspace-nav .tabs { flex-wrap:wrap; }
+@media(max-width:720px){.p1-entity-layout { grid-template-columns:1fr; }.p1-matrix-table th:first-child { min-width:125px; }.p1-matrix-table td { min-width:155px; }.p1-dialog { width:calc(100vw - 20px); }}
