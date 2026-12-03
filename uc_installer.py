@@ -62,6 +62,13 @@ from installer_services.deployment import atomic_json, deploy, journals, recover
 from installer_services.entities import CoreRead, dependencies, command_definitions, quote, entity_view
 from installer_services.management import matrix, validate_web_ui, discover_web_ui, ReleaseNotes, registration_etag
 from installer_services.batch import Batch
+from installer_services.monitoring import History, DEFAULT_POLICY, normalize_policy
+from installer_services.advanced import (normalize_runtime, docker_options, managed_mounts, config_files,
+    read_config, write_config, validate_text, tree_size, inspection, instance_name)
+from installer_services.repository_auth import RepositoryCredentials, repo_key
+from installer_services.disaster import (create_backup, decrypt_archive, extract_portable, import_fresh,
+    recover_import, resume_frozen, schedule_settings, public_schedule, schedule_due, backup_files,
+    backup_path, prune_backups, private_dir, FILES as BACKUP_FILES, TREES as BACKUP_TREES)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -128,6 +135,15 @@ RUNTIME_DATA_DIR = DATA_DIR / "integration-data"
 STATE_FILE = DATA_DIR / "state.json"
 DEPLOYMENT_DIR = DATA_DIR / "deployment-journal"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
+HISTORY = History(DATA_DIR / "monitoring.sqlite3")
+REPO_CREDENTIALS = RepositoryCredentials(DATA_DIR / "repository-credentials.json")
+BACKUP_DIR = DATA_DIR / "backups"
+BACKUP_SCHEDULE_FILE = DATA_DIR / "backup-schedule.json"
+BACKUP_FREEZE_FILE = DATA_DIR / "backup-freeze.json"
+RESTORE_MANIFEST = DATA_DIR / "restore-manifest.json"
+_startup_ready = threading.Event()
+if os.environ.get("UC_INSTALLER_DISABLE_BACKGROUND") == "1":
+    _startup_ready.set()
 REGISTRY_CACHE = DATA_DIR / "registry.json"
 for d in (APPS_DIR, CONFIG_DIR, RUNTIME_DATA_DIR):
     d.mkdir(parents=True, exist_ok=True)
@@ -927,7 +943,13 @@ def _gh(url: str) -> Any:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or parsed.hostname != "api.github.com":
         raise ValueError("GitHub API requests must use api.github.com over HTTPS")
-    resp = httpx.get(url, headers=github_headers(), timeout=12.0, follow_redirects=False)
+    headers = github_headers()
+    parts = parsed.path.strip("/").split("/")
+    if len(parts) >= 3 and parts[0] == "repos":
+        token = REPO_CREDENTIALS.for_repo(f"https://github.com/{parts[1]}/{parts[2]}")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    resp = httpx.get(url, headers=headers, timeout=12.0, follow_redirects=False)
     resp.raise_for_status()
     return resp.json()
 
@@ -994,10 +1016,14 @@ def base_environment(port: int, entrypoint: str | None,
 def _port_free(port: int, exclude: str | None = None) -> bool:
     """Free = not claimed by another managed instance and not bound on the host."""
     for iid, rec in load_state()["integrations"].items():
-        if iid != exclude and str(rec.get("port")) == str(port):
+        if iid != exclude and (str(rec.get("port")) == str(port) or any(
+                p.get("host") == port and p.get("protocol") == "tcp"
+                for p in (rec.get("advanced_runtime") or {}).get("ports", []))):
             return False
     with _jobs_lock:
-        if any(j.status == "running" and getattr(j, "port", None) == port and j.integration_id != exclude for j in JOBS.values()):
+        if any(j.status == "running" and j.integration_id != exclude and
+               (getattr(j, "port", None) == port or (port, "tcp") in getattr(j, "extra_ports", set()))
+               for j in JOBS.values()):
             return False
     if exclude:
         current = load_state()["integrations"].get(exclude, {})
@@ -1354,26 +1380,29 @@ def detect_stack(app_dir: Path) -> str:
 
 
 def clone_or_update(repo: str, app_dir: Path, log, ref: str | None = None) -> None:
+    env = REPO_CREDENTIALS.git_environment(repo)
+    def git(args, **kwargs):
+        return subprocess.run(args, env=env, **kwargs)
     pinned = bool(ref and ref != "latest")
     if pinned:
         shutil.rmtree(app_dir, ignore_errors=True)
         log(f"Cloning {repo} at {ref} ...")
         app_dir.parent.mkdir(parents=True, exist_ok=True)
-        result = subprocess.run(
+        result = git(
             ["git", "clone", "--recurse-submodules", "--depth", "1", "--branch", str(ref), repo, str(app_dir)]
         )
         if result.returncode != 0:
             # The ref may be a commit rather than a tag/branch.
             shutil.rmtree(app_dir, ignore_errors=True)
-            subprocess.run(
+            git(
                 ["git", "clone", "--recurse-submodules", "--depth", "1", repo, str(app_dir)], check=True
             )
-            subprocess.run(
+            git(
                 ["git", "-C", str(app_dir), "fetch", "--depth", "1", "origin", str(ref)], check=False
             )
-            subprocess.run(["git", "-C", str(app_dir), "checkout", str(ref)], check=True)
+            git(["git", "-C", str(app_dir), "checkout", str(ref)], check=True)
     elif (app_dir / ".git").exists():
-        current = subprocess.run(
+        current = git(
             ["git", "-C", str(app_dir), "config", "--get", "remote.origin.url"],
             capture_output=True, text=True, check=False,
         ).stdout.strip()
@@ -1382,22 +1411,22 @@ def clone_or_update(repo: str, app_dir: Path, log, ref: str | None = None) -> No
             log(f"Stored source points to {current}; recloning {repo} ...")
             shutil.rmtree(app_dir, ignore_errors=True)
             app_dir.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
+            git(
                 ["git", "clone", "--recurse-submodules", "--depth", "1", repo, str(app_dir)], check=True
             )
         else:
             log(f"Updating source in {app_dir.name} ...")
-            subprocess.run(["git", "-C", str(app_dir), "pull", "--ff-only"], check=True)
+            git(["git", "-C", str(app_dir), "pull", "--ff-only"], check=True)
     else:
         log(f"Cloning {repo} ...")
         app_dir.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
+        git(
             ["git", "clone", "--recurse-submodules", "--depth", "1", repo, str(app_dir)], check=True
         )
 
     # Several first-party integrations depend on git submodules or git-pinned
     # packages. Keep them initialized after both clone and update operations.
-    subprocess.run(
+    git(
         ["git", "-C", str(app_dir), "submodule", "update", "--init", "--recursive"], check=False
     )
 
@@ -1475,6 +1504,8 @@ def serialize_allocation(fn):
 
 
 def new_job(kind: str, integration_id: str, port: int | None = None) -> Job:
+    if kind != "backup-recovery":
+        _ensure_system_idle()
     if kind not in ("update", "deployment-recovery") and _deployment_pending(integration_id):
         raise HTTPException(409, "Deployment recovery is required; open Connection diagnostics")
     job = Job(kind, integration_id)
@@ -1810,7 +1841,19 @@ def _deployment_pending(instance_id):
     return [j for j in journals(DEPLOYMENT_DIR) if j.data["instance_id"] == instance_id]
 
 
+def _ensure_system_idle():
+    if not _startup_ready.is_set():
+        raise HTTPException(503, "Installer startup recovery in progress")
+    if BACKUP_FREEZE_FILE.exists() or (DATA_DIR / ".disaster-import" / "journal.json").exists():
+        raise HTTPException(409, "Backup or disaster import recovery is required")
+    with _jobs_lock:
+        if any(j.kind in ("system-backup", "system-restore", "backup-recovery") and j.status == "running"
+               for j in JOBS.values()):
+            raise HTTPException(409, "Backup or disaster recovery operation in progress")
+
+
 def _ensure_instance_idle(instance_id):
+    _ensure_system_idle()
     with _jobs_lock:
         if any(j.integration_id == instance_id and j.status == "running" for j in JOBS.values()):
             raise HTTPException(409, "Instance operation in progress")
@@ -1819,6 +1862,7 @@ def _ensure_instance_idle(instance_id):
 
 
 def _ensure_maintenance_idle():
+    _ensure_system_idle()
     with _jobs_lock:
         if any(j.status == "running" for j in JOBS.values()):
             raise HTTPException(409, "Wait for active integration operations to finish")
@@ -1849,13 +1893,16 @@ def _run_container(
     entry: dict[str, Any], instance_id: str, ordinal: int, image: str, source: str,
     port: int, extra_env: dict[str, str], entrypoint: str | None, job: Job,
     version: str = "latest", stack: str | None = None, platform: str | None = None,
-    selection: str | None = None,
+    selection: str | None = None, advanced_runtime: dict | None = None,
+    prepare_change=None, restore_state: str | None = None,
 ):
     integration_id = entry["id"]
     cfg = CONFIG_DIR / instance_id
     previous = load_state()["integrations"].get(instance_id)
     prev = dict(previous or {})
     existing = _container_for(instance_id)
+    if restore_state is not None and existing is not None:
+        raise RuntimeError("Disaster recovery can recreate only missing containers")
     if existing is not None:
         existing.reload()
         labels = existing.attrs.get("Config", {}).get("Labels") or {}
@@ -1866,12 +1913,16 @@ def _run_container(
             previous = prev
     env = base_environment(port, entrypoint, entry)
     env.update({str(k): str(v) for k, v in (extra_env or {}).items()})
+    runtime = _validated_runtime(entry, port, advanced_runtime if advanced_runtime is not None else prev.get("advanced_runtime"))
+    if runtime["network"] == "bridge":
+        env["UC_INTEGRATION_HTTP_PORT"] = str(port)
+        env["UC_INTEGRATION_HTTP_HOST"] = "0.0.0.0"
     base_driver = entry_base_driver_id(entry)
     driver_id = instance_driver_id(base_driver, ordinal)
     name = entry.get("name", integration_id)
     label = instance_label(name, ordinal)
     volumes = {str(cfg): {"bind": "/config", "mode": "rw"}}
-    run_kwargs: dict[str, Any] = {}
+    run_kwargs: dict[str, Any] = docker_options(runtime, port)
     if platform:
         run_kwargs["platform"] = platform
     command = external_runtime_profile(entry).get("command")
@@ -1902,6 +1953,7 @@ def _run_container(
         "auto_update": prev.get("auto_update", False),
         "update_policy": prev.get("update_policy"),
         "web_ui": prev.get("web_ui"),
+        "advanced_runtime": runtime,
         "installed_at": prev.get("installed_at") or datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -1911,7 +1963,9 @@ def _run_container(
     known_remotes = set()
     if previous and "remotes" in _snapshots:
         known_remotes = {row["remote_id"] for row in api_registrations().get(instance_id, [])}
-    baseline = service.capture(previous, current, job, known_remote_ids=known_remotes)
+    if restore_state is not None and previous and current["driver_id"] != previous.get("driver_id"):
+        raise RuntimeError("Recovered driver identity differs from backup")
+    baseline = [] if restore_state is not None else service.capture(previous, current, job, known_remote_ids=known_remotes)
     if baseline:
         job.log(f"Captured {len(baseline)} matching Remote registration(s)")
     else:
@@ -1919,22 +1973,37 @@ def _run_container(
     if image.startswith("sha256:") and prev.get("image"):
         current["image"] = prev["image"]
 
+    original_state = existing.status if existing is not None and (advanced_runtime is not None or prepare_change is not None) else "running"
+    desired = restore_state if restore_state is not None else original_state
+
     def prepare():
         job.stage(70, "Preparing runtime")
         _prepare_config_directory(image, cfg, job)
         volumes.update(_runtime_volumes(entry, instance_id, image, job))
+        volumes.update(managed_mounts(RUNTIME_DATA_DIR / instance_id / "custom-mounts", runtime,
+                                     _prepare_config_directory, image, job))
+        if prepare_change is not None:
+            prepare_change()
 
     def create():
         job.stage(75, "Waiting for port release")
         _wait_for_port_release(port, job)
-        job.stage(80, "Starting container")
-        job.log(f"Starting container '{instance_id}' on port {port} ...")
-        return get_docker().containers.run(
+        for mapping in runtime["ports"]:
+            if mapping["protocol"] == "tcp":
+                _wait_for_port_release(mapping["host"], job)
+            elif _udp_bound(mapping["host"]):
+                raise RuntimeError(f"UDP port {mapping['host']} is already occupied")
+        job.stage(80, "Creating container")
+        job.log(f"Creating container '{instance_id}' on port {port} ...")
+        containers = get_docker().containers
+        if desired in ("running", "restarting", "paused", "missing"):
+            launch = containers.run
+            run_kwargs["detach"] = True
+        else:
+            launch = containers.create
+        return launch(
             image,
             name=instance_id,
-            detach=True,
-            network_mode="host",
-            restart_policy={"Name": "on-failure", "MaximumRetryCount": 5},
             environment=env,
             volumes=volumes,
             labels={
@@ -1951,6 +2020,16 @@ def _run_container(
         )
     
     def verify(container):
+        if desired not in ("running", "restarting", "paused", "missing"):
+            if any(row.get("state") == "ACTIVE" or row.get("old_url") != row.get("new_url") for row in baseline):
+                raise RuntimeError("Stopped container has a registration requiring live verification")
+            container.reload()
+            if container.status not in ("created", "exited"):
+                raise RuntimeError("Stopped deployment did not remain stopped")
+            current["image_id"] = container.image.id
+            current["updated_at"] = datetime.now(timezone.utc).isoformat()
+            job.log("Container created without starting; readiness will be checked when explicitly started")
+            return
         job.stage(90, "Verifying Docker and Integration API startup")
         _verify_container_started(container, job, port)
         probe = _verify_application(port, entry, job)
@@ -1962,10 +2041,12 @@ def _run_container(
                 job.log("Authenticated connection confirmed by an active Remote")
             elif probe.get("protocol"):
                 job.log("WARNING: UC API recognized; authenticated request could not be verified")
-            elif previous:
+            elif previous and restore_state is None:
                 raise RuntimeError("Protected WebSocket could not be verified by an active Remote; replacement refused")
             else:
                 job.log("WARNING: WebSocket authentication required; complete registration and run Connection diagnostics")
+        if desired == "paused":
+            container.pause()
         current["updated_at"] = datetime.now(timezone.utc).isoformat()
 
     deploy(journal_root=DEPLOYMENT_DIR, job=job, instance_id=instance_id,
@@ -2876,6 +2957,7 @@ def _lifecycle(instance_id: str, action: str) -> dict[str, str]:
         raise HTTPException(404, "Container not found")
     _ensure_instance_idle(instance_id)
     getattr(c, action)()
+    HISTORY.suspend(instance_id, action == "stop")
     _request_snapshots("runtime", "stats", "overview")
     record_event("lifecycle", instance_id, f"{action} requested")
     return {"status": "ok", "action": action}
@@ -2914,6 +2996,7 @@ def api_remove(instance_id: str, purge: bool = False, acknowledge_dependencies: 
             raise HTTPException(409, "Container is not managed by this installer")
         c.remove(force=True)
     forget_integration(instance_id)
+    HISTORY.forget(instance_id)
     if purge:
         shutil.rmtree(CONFIG_DIR / instance_id, ignore_errors=True)
         shutil.rmtree(RUNTIME_DATA_DIR / instance_id, ignore_errors=True)
@@ -3034,6 +3117,8 @@ def _compute_stats(container) -> dict[str, Any]:
         "mem_limit": limit,
         "mem_pct": round(used / limit * 100.0, 1) if limit else None,
         "pids": (st.get("pids_stats") or {}).get("current"),
+        "net_rx": sum(int(n.get("rx_bytes", 0)) for n in st["networks"].values()) if st.get("networks") else None,
+        "net_tx": sum(int(n.get("tx_bytes", 0)) for n in st["networks"].values()) if st.get("networks") else None,
     }
 
 
@@ -3339,7 +3424,9 @@ def api_remotes_list() -> dict[str, Any]:
 
 
 @app.post("/api/remotes", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_remotes_create(body: RemoteBody) -> dict[str, Any]:
+    _ensure_system_idle()
     scheme, host, port = parse_address(body.address)
     if not host:
         raise HTTPException(400, "Could not parse the remote address")
@@ -3360,7 +3447,9 @@ def api_remotes_create(body: RemoteBody) -> dict[str, Any]:
 
 
 @app.put("/api/remotes/{rid}", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_remotes_update(rid: str, body: RemoteBody) -> dict[str, Any]:
+    _ensure_system_idle()
     with _remotes_lock:
         data = load_remotes()
         remote = data["remotes"].get(rid)
@@ -3382,7 +3471,9 @@ def api_remotes_update(rid: str, body: RemoteBody) -> dict[str, Any]:
 
 
 @app.delete("/api/remotes/{rid}", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_remotes_delete(rid: str) -> dict[str, str]:
+    _ensure_system_idle()
     with _remotes_lock:
         data = load_remotes()
         data["remotes"].pop(rid, None)
@@ -3393,7 +3484,9 @@ def api_remotes_delete(rid: str) -> dict[str, str]:
 
 
 @app.post("/api/remotes/active", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_remotes_active(body: ActiveRemoteBody) -> dict[str, Any]:
+    _ensure_system_idle()
     with _remotes_lock:
         data = load_remotes()
         if body.id and body.id not in data["remotes"]:
@@ -4317,7 +4410,9 @@ def api_settings_export() -> dict[str, Any]:
 
 
 @app.post("/api/settings/import", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_settings_import(body: SettingsImportBody) -> dict[str, Any]:
+    _ensure_system_idle()
     payload = body.payload or {}
     settings = payload.get("settings") or {}
     allowed = {k:v for k,v in settings.items() if k in {"port_start","registry_url","update_repo","update_branch","update_service","health_probe"}}
@@ -4652,7 +4747,9 @@ def api_get_setup() -> dict[str, Any]:
 
 
 @app.post("/api/setup", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_post_setup(body: SetupBody) -> dict[str, Any]:
+    _ensure_system_idle()
     patch: dict[str, Any] = {"setup_complete": bool(body.complete)}
     if body.port_start:
         patch["port_start"] = int(body.port_start)
@@ -4790,7 +4887,12 @@ def _collect_runtime_snapshot():
 
 def _collect_stats_snapshot():
     _refresh_stats()
-    return _stats_cache["data"]
+    data = _stats_cache["data"]
+    try:
+        HISTORY.sample(load_state()["integrations"], data)
+    except Exception:
+        pass  # History failure must not make live metrics unavailable.
+    return data
 
 
 def _collect_version_snapshot():
@@ -5070,6 +5172,8 @@ def index():
 def _startup_reconcile():
     try:
         with _allocation_lock:
+            recover_import(DATA_DIR)
+            resume_frozen(BACKUP_FREEZE_FILE, _container_for)
             for journal in journals(DEPLOYMENT_DIR):
                 iid = journal.data["instance_id"]
                 try:
@@ -5080,12 +5184,15 @@ def _startup_reconcile():
             reconcile_state()
     except Exception as exc:
         record_event("error", None, f"Startup recovery failed ({type(exc).__name__})")
+    finally:
+        _startup_ready.set()
 
 if os.environ.get("UC_INSTALLER_DISABLE_BACKGROUND") != "1":
     registry_commit()
     threading.Thread(target=_startup_reconcile, daemon=True).start()
     _start_snapshot_workers()
     threading.Thread(target=_alert_monitor, daemon=True).start()
+    threading.Thread(target=_p2_monitor, daemon=True).start()
 
 if __name__ == "__main__":
     import uvicorn
