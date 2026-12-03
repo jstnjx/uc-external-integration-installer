@@ -1,0 +1,23 @@
+/* P2 workspaces inherit the installer palette and responsive layout. */
+.p2-section { padding:14px; border:1px solid var(--line); background:var(--card); border-radius:var(--r-lg); margin:10px 0; min-width:0; overflow-wrap:anywhere; }
+.p2-section h3,.p2-section h4 { margin:0 0 8px; }
+.p2-section p { margin:5px 0; }
+.p2-metrics-controls { display:flex; flex-wrap:wrap; gap:12px; }
+.p2-metrics-controls label { display:flex; align-items:center; gap:8px; }
+.p2-metric-selection { display:flex; flex-wrap:wrap; gap:4px 16px; }
+.p2-metric-selection .p1-choice { margin:4px 0; }
+.p2-chart { padding:14px; border:1px solid var(--line); background:var(--card); border-radius:var(--r-lg); min-height:100px; }
+.p2-chart svg { display:block; width:100%; min-height:200px; }
+.p2-legend { display:flex; flex-wrap:wrap; gap:10px; padding:8px 0; }
+.p2-legend span { display:flex; align-items:center; gap:6px; font-size:12px; }
+.p2-legend i { width:13px; height:3px; border-radius:2px; }
+.p2-summary { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:10px; }
+.p2-editor-row { display:flex; flex-wrap:wrap; align-items:flex-end; gap:8px; border-bottom:1px solid var(--line); padding-bottom:8px; }
+.p2-editor-row .p1-field { flex:1 1 125px; margin:4px 0; min-width:0; }
+.p2-editor-row .p1-choice { align-self:center; }
+.p2-editor { min-height:260px; resize:vertical; width:100%; }
+.p2-backup-row { display:flex; align-items:center; flex-wrap:wrap; gap:10px; background:var(--card); border:1px solid var(--line); border-radius:var(--r-md); padding:12px; overflow-wrap:anywhere; }
+.p2-backup-row > div,.p2-backup-row > strong { flex:1; min-width:180px; }
+.p2-backup-row p { margin:3px 0; }
+.p2-dialog .p1-log { max-height:60vh; }
+@media(max-width:600px){.p2-chart{padding:4px;overflow:auto;}.p2-chart svg{min-width:560px;}.p2-editor-row .p1-field{flex-basis:100%;}.p2-backup-row>div{flex-basis:100%;}}

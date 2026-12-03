@@ -69,6 +69,8 @@
         <span class="count" id="updatesCount"></span></button>
 <button class="tab" id="tabMatrixBtn" onclick="switchTab('matrix')">Registrations</button>
 <button class="tab" id="tabEntitiesBtn" onclick="switchTab('entities')">Entities</button>
+<button class="tab" id="tabMetricsBtn" onclick="switchTab('metrics')">Metrics</button>
+<button class="tab" id="tabBackupsBtn" onclick="switchTab('backups')">Backups</button>
 </div>
 <div class="workspace-hint" id="workspaceHint">Operate containers, versions, registration, and runtime health.</div>
 </div>
@@ -128,6 +130,15 @@
 <div class="control-bar p1-entity-selectors"><select class="filter" id="entityRemote" aria-label="Remote"></select><select class="filter" id="entityIntegration" aria-label="Integration"></select><div class="search"><input id="entitySearch" placeholder="Search entities…" oninput="renderExplorerRows()"/></div><select id="entityFilter" class="filter" aria-label="Configuration status" onchange="renderExplorerRows()"><option value="">All entities</option><option value="configured">Configured</option><option value="available">Available</option></select></div>
 <div class="section-actions"><button class="btn btn-line btn-sm" onclick="showExplorerDependencies()">Dependency analysis</button></div>
 <p class="hint" id="entityStatus" role="status"></p><div class="p1-entity-layout"><div id="entityRows" class="rows"></div><div id="entityDetail" class="p1-entity-detail"></div></div>
+</section>
+<section id="metrics" style="display:none">
+<div class="section-head"><div><h3>Historical monitoring</h3><p>Compare resource usage, uptime and health history across integrations.</p></div><div class="section-actions"><button class="btn btn-line" onclick="openStorageUsage()">Storage</button><button class="btn btn-line" onclick="loadMetrics()">Refresh</button></div></div>
+<div class="control-bar p2-metrics-controls"><label>Range <select class="filter" id="metricsHours"><option value="1">1 hour</option><option value="6">6 hours</option><option value="24" selected>24 hours</option><option value="168">7 days</option><option value="720">30 days</option></select></label><label>Metric <select class="filter" id="metricsField"><option value="mem_used">Memory usage</option><option value="cpu_pct">CPU usage</option><option value="net_rx">Network received (cumulative)</option><option value="net_tx">Network sent (cumulative)</option><option value="uptime">Uptime</option><option value="restarts">Restart count</option><option value="unhealthy_samples">Unhealthy samples</option></select></label></div>
+<div id="metricsInstances" class="p2-metric-selection"></div><p class="hint" id="metricsStatus" role="status"></p><div id="metricsChart" class="p2-chart"></div><div id="metricsSummary" class="p2-summary"></div>
+</section>
+<section id="backups" style="display:none">
+<div class="section-head"><div><h3>Backups and disaster recovery</h3><p>Encrypted portable archives with exact Docker images, runtime data and installer settings.</p></div><div class="section-actions"><button class="btn btn-line" onclick="openBackupSchedule()">Schedule</button><button class="btn btn-line" onclick="openRepositoryCredentials()">Private repositories</button><button class="btn btn-line" onclick="openStorageUsage()">Storage</button><button class="btn btn-primary" onclick="openCreateBackup()">Create backup</button><button class="btn btn-line" onclick="openDisasterRestore()">Restore to this host</button></div></div>
+<div id="backupNotice"></div><p class="hint" id="backupStatus" role="status"></p><div id="backupScheduleSummary" class="p2-section"></div><div id="backupRows" class="rows"></div><div id="restoreRows"></div>
 </section>
 </div><div class="workspace-panel" data-workspace-panel="true" id="cfgBack">
 <div class="workspace-view">
@@ -354,7 +365,7 @@
 </section>
 <section class="settings-section" data-settings-tab="backup">
 <h3>Backup and restore</h3><div class="hint">Export or restore all installer configuration and instance state.</div>
-<div class="settings-actions"><button class="btn btn-primary btn-sm" onclick="downloadBackup()">Download backup</button><input accept=".tar.gz,.tgz,application/gzip" id="restoreFile" onchange="restoreBackup(this.files[0])" style="display:none" type="file"/><button class="btn btn-line btn-sm" onclick="$('restoreFile').click()">Restore backup…</button></div>
+<div class="settings-actions"><button class="btn btn-primary btn-sm" onclick="switchTab('backups')">Encrypted backups and disaster recovery</button><button class="btn btn-line btn-sm" onclick="downloadBackup()">Download legacy data backup</button><input accept=".tar.gz,.tgz,application/gzip" id="restoreFile" onchange="restoreBackup(this.files[0])" style="display:none" type="file"/><button class="btn btn-line btn-sm" onclick="$('restoreFile').click()">Restore backup…</button></div>
 </section>
 <section class="settings-section" data-settings-tab="docker">
 <h3>Docker maintenance</h3><div class="hint">Choose exactly how managed containers and build artifacts should be reconciled or cleaned.</div>
@@ -490,11 +501,11 @@
 <button class="back-to-top" id="backToTop" type="button" aria-label="Back to top" title="Back to top" onclick="scrollToTop()"><span class="material-symbols-outlined" aria-hidden="true">arrow_upward</span></button>
 <div id="toasts"></div>
 <script src="/static/api.js?v=5.9.3-registry-preview"></script>
-<script src="/static/app.js?v=5.9.7-registry-preview-registration-fix-version-selection-p1"></script>
+<script src="/static/app.js?v=5.9.8-p2"></script>
 <script src="/static/navigation.js?v=5.9.4-registry-preview-registration-fix"></script>
 <script src="/static/dialogs.js?v=5.9.3-registry-preview"></script>
 <script src="/static/logs.js?v=5.9.3-registry-preview"></script>
-<script src="/static/installed.js?v=5.9.6-registry-preview-version-selection-setup-p1"></script>
+<script src="/static/installed.js?v=5.9.7-p2"></script>
 <script src="/static/remotes.js?v=5.9.3-registry-preview"></script>
 <script src="/static/settings.js?v=5.9.3-registry-preview"></script>
 <script src="/static/operations.js?v=5.9.3-registry-preview"></script>
@@ -510,5 +521,7 @@
 <link rel="stylesheet" href="/static/management.css?v=2">
 <script src="/static/management.js?v=3"></script>
 <script src="/static/install-wizard.js?v=1"></script>
+<link rel="stylesheet" href="/static/operations-p2.css?v=1">
+<script src="/static/operations-p2.js?v=1"></script>
 </body>
 </html>

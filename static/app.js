@@ -401,7 +401,7 @@ async function doInstanceRestore(file) {
   try {
     const r = await fetch('/api/instances/' + restoreTarget + '/restore', { method: 'POST', headers: h, body: fd });
     const j = await r.json(); if (!r.ok) throw new Error(j.detail || 'failed');
-    toast('Restored — restart the instance to apply', 'ok');
+    if(j.job_id)followJob(j.job_id,'Restoring '+restoreTarget);else toast('Restored — restart the instance to apply','ok');
   } catch (e) { toast('Restore failed: ' + e.message, 'bad'); }
   $('instRestoreFile').value = '';
 }
@@ -1440,19 +1440,25 @@ function switchTab(t) {
   $('updates').style.display = t === 'updates' ? 'block' : 'none';
   $('matrix').style.display = t === 'matrix' ? 'block' : 'none';
   $('entities').style.display = t === 'entities' ? 'block' : 'none';
+  $('metrics').style.display = t === 'metrics' ? 'block' : 'none';
+  $('backups').style.display = t === 'backups' ? 'block' : 'none';
   $('tabUpdatesBtn').classList.toggle('active', t === 'updates');
-  for (const [id, active] of [['tabInstalledBtn',t==='installed'],['tabBrowseBtn',t==='browse'],['tabUpdatesBtn',t==='updates'],['tabMatrixBtn',t==='matrix'],['tabEntitiesBtn',t==='entities']]) {
+  for (const [id, active] of [['tabInstalledBtn',t==='installed'],['tabBrowseBtn',t==='browse'],['tabUpdatesBtn',t==='updates'],['tabMatrixBtn',t==='matrix'],['tabEntitiesBtn',t==='entities'],['tabMetricsBtn',t==='metrics'],['tabBackupsBtn',t==='backups']]) {
     if (active) $(id).setAttribute('aria-current','page'); else $(id).removeAttribute('aria-current');
   }
   $('tabBrowseBtn').classList.toggle('active', t === 'browse');
   $('tabInstalledBtn').classList.toggle('active', t === 'installed');
   $('tabMatrixBtn').classList.toggle('active', t === 'matrix');
   $('tabEntitiesBtn').classList.toggle('active', t === 'entities');
-  if ($('workspaceHint')) $('workspaceHint').textContent = t === 'installed' ? 'Operate containers, versions, registration, and runtime health.' : t === 'updates' ? 'Review available integration releases and update policies.' : t === 'matrix' ? 'Manage integrations across all configured Remotes.' : t === 'entities' ? 'Inspect entities, commands and dependencies.' : 'Find integrations from the configured registry.';
+  $('tabMetricsBtn').classList.toggle('active', t === 'metrics');
+  $('tabBackupsBtn').classList.toggle('active', t === 'backups');
+  if ($('workspaceHint')) $('workspaceHint').textContent = t === 'installed' ? 'Operate containers, versions, registration, and runtime health.' : t === 'updates' ? 'Review available integration releases and update policies.' : t === 'matrix' ? 'Manage integrations across all configured Remotes.' : t === 'entities' ? 'Inspect entities, commands and dependencies.' : t === 'metrics' ? 'Historical resource monitoring and recovery status.' : t === 'backups' ? 'Manage portable encrypted backups and host recovery.' : 'Find integrations from the configured registry.';
   if (t === 'installed') refreshInstalledData(false);
   if (t === 'browse') renderBrowse();
   if (t === 'matrix' && typeof loadRegistrationMatrix === 'function') loadRegistrationMatrix();
   if (t === 'entities' && typeof renderEntityExplorer === 'function') renderEntityExplorer();
+  if (t === 'metrics' && typeof loadMetrics === 'function') loadMetrics();
+  if (t === 'backups' && typeof loadPortableBackups === 'function') loadPortableBackups();
   if (t === 'updates') { if (typeof renderUpdates === 'function') renderUpdates(); refreshInstalledData(true); }
 }
 function hideAllWorkspacePanels() {
@@ -1828,7 +1834,7 @@ function setHash(route,replace=false){ const h='#/'+route; if(location.hash!==h)
 const _switchTab=switchTab; switchTab=function(t){ _switchTab(t); setHash(t); };
 const _showWorkspacePanel=showWorkspacePanel; showWorkspacePanel=function(id){ _showWorkspacePanel(id); setHash(routeForPanel(id)); };
 const _hideWorkspacePanel=hideWorkspacePanel; hideWorkspacePanel=function(id){ _hideWorkspacePanel(id); setHash(TAB||'browse'); };
-function applyRoute(){ const r=(location.hash||'#/installed').replace(/^#\/?/,''); if(['browse','installed','updates','matrix','entities'].includes(r)){_switchTab(r);return;} if(r==='remotes'){openRemotes();return;} if(r==='activity'){openActivity();return;} if(r==='health'){openHealth();return;} if(r==='diagnostics'){openDiagnostics();return;} if(r==='settings'){openMaint();return;} if(r==='repository-install'){openRepositoryInstall();return;} if(r==='installer-logs'){openInstallerLogs();return;} if(r.startsWith('logs/')){openLogs(decodeURIComponent(r.slice(5)));return;} }
+function applyRoute(){ const r=(location.hash||'#/installed').replace(/^#\/?/,''); if(['browse','installed','updates','matrix','entities','metrics','backups'].includes(r)){_switchTab(r);return;} if(r==='remotes'){openRemotes();return;} if(r==='activity'){openActivity();return;} if(r==='health'){openHealth();return;} if(r==='diagnostics'){openDiagnostics();return;} if(r==='settings'){openMaint();return;} if(r==='repository-install'){openRepositoryInstall();return;} if(r==='installer-logs'){openInstallerLogs();return;} if(r.startsWith('logs/')){openLogs(decodeURIComponent(r.slice(5)));return;} }
 window.addEventListener('popstate',applyRoute);
 
 const OPERATION_TTL = { success: 12000, failed: 30000 };
