@@ -3437,7 +3437,7 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
     rec = load_state()["integrations"].get(body.integration_id)
     if rec is None:
         raise HTTPException(404, "Instance is not installed")
-    entry = resolve_integration_entry(rec.get("integration_id", body.integration_id)) or entry_from_record(rec)
+    entry = entry_from_record(rec)
     port = int(rec.get("port"))
     advertise = body.advertise_ip or remote.get("advertise_ip") or detect_host_ip(remote["host"])
     if not advertise:
@@ -3810,11 +3810,13 @@ def api_reconnect_integration(rid: str, instance_id: str, body: RegistrationRepa
         else:
             if driver.get("enabled") is False:
                 raise HTTPException(409, "Driver is disabled on this Remote")
-            for instance in core.instances(rec["driver_id"]):
-                if instance.get("enabled") is not False:
-                    response = remote_request(core.remote, "PUT", "/intg/instances/" +
-                                              quote(instance["integration_id"]) + "?cmd=CONNECT", timeout=15)
-                    response.raise_for_status()
+            instances = [instance for instance in core.instances(rec["driver_id"]) if instance.get("enabled") is not False]
+            if not instances:
+                raise HTTPException(409, "No enabled integration instances; complete native setup first")
+            for instance in instances:
+                response = remote_request(core.remote, "PUT", "/intg/instances/" +
+                                          quote(instance["integration_id"]) + "?cmd=CONNECT", timeout=15)
+                response.raise_for_status()
         latest = core.driver(rec["driver_id"])
         if not latest or latest.get("driver_url") != expected:
             raise HTTPException(502, "Remote did not confirm the expected registration URL")
@@ -4236,7 +4238,7 @@ def api_registration_preflight(rid: str, instance_id: str) -> dict[str, Any]:
     rec = load_state()["integrations"].get(instance_id)
     if not rec:
         raise HTTPException(404, "Instance is not installed")
-    entry = resolve_integration_entry(rec.get("integration_id", instance_id)) or entry_from_record(rec)
+    entry = entry_from_record(rec)
     advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
     payload = build_driver_payload(entry, rec, advertise or "0.0.0.0", int(rec.get("port") or 0))
     issues: list[dict[str, Any]] = []

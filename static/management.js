@@ -410,7 +410,10 @@
       start.disabled=true;close.disabled=true;stop.disabled=true;
       try{
         const batch=await api('/api/update-batches',{method:'POST',body:JSON.stringify({items:targets.map(t=>({instance_id:t.instance_id,version:t.version})),stop_on_error:stop.checked}),timeout:30000});
-        d.close();followJob(batch.id,'Updating '+targets.length+' integrations');await loadBatches();
+        d.close();addOperation(batch.id,'Updating '+targets.length+' integrations');
+        // The batch panel already owns progress and cancellation. Do not cover it with the floating drawer.
+        if($id('operationDrawer')?.classList.contains('open'))toggleOperationDrawer();
+        await loadBatches();
       }catch(error){status.textContent=error.message;start.disabled=false;close.disabled=false;stop.disabled=false;}
     },'primary');foot.append(start);d.addEventListener('cancel',e=>{if(close.disabled)e.preventDefault();});
   }

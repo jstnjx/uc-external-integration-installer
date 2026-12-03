@@ -220,6 +220,98 @@ Markdown is displayed as plain text; unsupported fields or images may require
 the Remote web configurator. Keep-alive is used when the Remote advertises a
 session lease.
 
+### Guided integration installation
+
+The registry installation form, additional-instance form, custom GitHub repository
+form and release archive upload lead into one guided installation workflow:
+
+1. Select the version and optional port/environment variables; leave defaults to skip customization.
+2. Review the installation and optionally select one or more configured Remotes.
+3. Deploy the container and follow its actual installation job.
+4. Register the driver on each selected Remote, or skip that Remote.
+5. Open native setup and complete any required pairing or configuration; skip if desired.
+6. Review installation, registration and configuration outcomes.
+
+Closing the wizard during a deployment does not cancel the underlying transaction.
+The operation remains visible in Operations. Failed or uncertain registration and
+setup results are not reported as successful.
+
+### Registration matrix
+
+Open the **Registrations** tab to see each installed instance against every
+configured Remote. The matrix uses backend-owned Remote snapshots; unavailable
+or stale Remotes are reported as unknown, not as unregistered.
+
+Actions include register, configure, reconnect, inspect entities, repair a URL,
+refresh driver metadata and unregister. Reconnect requests target enabled
+integration instances. URL repair uses the Core API PATCH endpoint and verifies
+that the registration has not changed since review; it never deletes and
+re-registers a driver. A non-external driver with a conflicting identifier is
+not modified.
+
+### Entity explorer and dependency analysis
+
+Open **Entities** or choose **Entities** from an integration's management
+actions. Select a Remote and installed instance to browse configured entities
+and additional available entities. Inspect identifiers, types, features,
+states and attributes, and search or filter by configuration status.
+
+For configured entities the command list is retrieved via the Core WebSocket
+`get_entity_commands` request, with command metadata from
+`/api/cfg/entity/commands`. Testing a command requires explicit confirmation
+and JSON parameters; the backend verifies entity ownership and command support
+again immediately before submitting it. The installer does not guess commands
+from the entity type. If the Remote firmware does not expose entity-specific
+commands or authentication is unavailable, command execution is disabled.
+
+**Dependency analysis** checks the entity IDs of the selected integration
+against activities (included entities, sequences, button mappings and UI),
+macros, remote-entity mappings/UI, profile/Home pages and groups where exposed
+by the Core API. Unavailable sections are flagged as incomplete rather than
+claimed to be clear. References embedded inside opaque custom scripts or
+undocumented structures cannot be guaranteed to be found.
+
+All removal and unregistration actions require dependency review and explicit
+confirmation when invoked from the UI, including bulk removal. The backend
+rejects destructive requests with references or incomplete scans unless the
+caller explicitly acknowledges dependencies using the
+`acknowledge_dependencies=true` query parameter. Removing an installer-managed
+container does not automatically unregister its drivers.
+
+### Integration Web UI
+
+Open **Installed → Integration details → Management → Web UI settings**.
+Configure a port, protocol and path or an explicit HTTP(S) URL. The detector
+checks HTTP endpoints on listening sockets owned by the selected container's
+processes; it does not scan unrelated host services. Detected endpoints are
+candidates, not a guarantee of a management UI. Non-loopback-only listeners,
+paths other than the root, and environments without readable Linux procfs may
+require manual configuration.
+
+**Open Web UI** opens the saved address in a new tab by default. Optional
+isolated embedding uses a sandbox without same-origin privileges, does not
+forward installer credentials, and always offers an external link. Browser
+frame restrictions, authentication/storage requirements and HTTPS mixed-content
+policies can make an embedded interface unavailable.
+
+### Release notes and batch updates
+
+The **Updates** tab supports exact-tag GitHub release notes with published dates,
+pre-release labels, highlighted potential breaking changes, release links and
+commit comparison links. Missing release notes are reported honestly; plain Git
+tags may not have an associated release description. Notes are rendered as text
+to avoid executing untrusted repository markup.
+
+Select updates individually, select all, or clear the selection. **Update all /
+Update selected** opens a target-version review with a stop-on-error option.
+The backend validates the reviewed target versions and reserves the selected
+instances, then executes them sequentially through transactional deployments.
+A batch displays queued, running, successful, failed and skipped outcomes.
+**Stop after current update** lets the in-progress transaction finish or roll
+back safely and skips remaining members. Batch state is retained during the
+installer process lifetime; persistent queue recovery after a process crash is
+a separate roadmap item.
+
 ### Transactional integration deployments
 
 Installation, rebuilds, version changes, automatic updates and container
@@ -324,7 +416,7 @@ integrations expose a dedicated endpoint instead. The Home Assistant integration
 for example, listens at `/ws`; the installer now includes this path automatically
 when registering it with a Remote. Custom repository installs can set the same
 value with the **WebSocket path** advanced option. Existing Remote registrations
-with an outdated URL are replaced automatically the next time **Register** is used.
+with an outdated URL must be reviewed in the Registration matrix. **Repair URL** patches the existing external driver without deleting its configured entities.
 
 Managed containers have mDNS publishing disabled by default because the installer
 registers them directly through the Remote Core API. This prevents duplicate mDNS
@@ -386,7 +478,7 @@ for file in static/*.js; do node --check "$file"; done
 ```
 
 GitHub Actions runs Python 3.11 and 3.13 tests, undefined-name checks, OpenAPI
-generation, frontend syntax checks, and an isolated Docker-backed replacement
+generation, frontend syntax checks, a Chromium browser smoke test for the P1 workflows, and an isolated Docker-backed replacement
 and rollback smoke test. The loopback WebSocket tests exchange real UC protocol
 messages; Remote API behavior is tested with mocks.
 
@@ -407,7 +499,10 @@ uc-external-integration-installer/
 │   ├── setup.py
 │   ├── backup.py
 │   ├── connectivity.py
-│   └── deployment.py
+│   ├── deployment.py
+│   ├── entities.py
+│   ├── management.py
+│   └── batch.py
 ├── tests/                    # service, API, protocol and Docker regression tests
 ├── static/
 │   ├── index.html
@@ -476,6 +571,24 @@ http://<host-ip>:8900/docs
 | `GET` | `/api/registry` | Read the integration registry |
 | `GET` | `/api/updates` | Check installed integration updates |
 | `GET` | `/api/integrations/{id}/versions` | List available integration versions |
+
+### Integration management (P1)
+
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| GET | `/api/registration-matrix` | Backend snapshot of per-Remote registrations and driver states |
+| POST | `/api/remotes/{rid}/instances/{id}/reconnect` | Reconnect or explicitly repair a matching external registration |
+| GET | `/api/remotes/{rid}/instances/{id}/entities` | Configured and available entities |
+| GET | `/api/remotes/{rid}/instances/{id}/entities/{entity_id}/commands` | Entity-specific command definitions |
+| PUT | `/api/remotes/{rid}/instances/{id}/entities/{entity_id}/command` | Test a confirmed, supported command |
+| GET | `/api/instances/{id}/dependencies` | Analyze entity references across Remotes (optional `remote_id`) |
+| GET | `/api/remotes/{rid}/drivers/{driver_id}/dependencies` | Analyze references for a specific Remote driver |
+| GET / PUT | `/api/instances/{id}/web-ui` | Read or save Web UI settings |
+| GET | `/api/instances/{id}/web-ui/discover` | Detect container-owned HTTP endpoints |
+| GET | `/api/instances/{id}/release-notes?tag=...` | Retrieve exact-tag release metadata |
+| GET / POST | `/api/update-batches` | List or start sequential update batches |
+| GET | `/api/update-batches/{batch_id}` | Read batch progress and member outcomes |
+| POST | `/api/update-batches/{batch_id}/stop` | Stop queued updates after the current member finishes |
 
 ### Installed integrations
 

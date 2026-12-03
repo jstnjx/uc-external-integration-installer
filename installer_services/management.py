@@ -67,7 +67,7 @@ def matrix(records, remotes, snapshot, identity, expected_url):
                 else:
                     cell["status"] = {"IDLE": "idle", "CONNECTING": "connecting",
                                       "RECONNECTING": "connecting", "ERROR": "error"}.get(state, "unknown")
-                if not reachable:
+                if not reachable or not expected:
                     cell["status"] = "unknown"
             elif reachable:
                 cell["status"] = "unregistered"
