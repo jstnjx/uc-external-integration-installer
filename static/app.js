@@ -20,9 +20,23 @@ function headers(extra) {
   return h;
 }
 async function api(path, opts) {
-  const res = await fetch(path, Object.assign({ headers: headers() }, opts || {}));
-  if (res.status === 401) { $('lockbar').classList.add('show'); throw new Error('Unauthorized'); }
-  if (!res.ok) { let d = ''; try { d = (await res.json()).detail; } catch(e){} throw new Error(d || ('HTTP ' + res.status)); }
+  let res;
+  try {
+    res = await fetch(path, Object.assign({ headers: headers() }, opts || {}));
+  } catch (error) {
+    // HTTP responses and intentional aborts are not transport failures.
+    if (error.name !== 'AbortError') error.transport = true;
+    throw error;
+  }
+  if (res.status === 401) {
+    $('lockbar').classList.add('show');
+    throw Object.assign(new Error('Unauthorized'), {status: res.status});
+  }
+  if (!res.ok) {
+    let d = '';
+    try { d = (await res.json()).detail; } catch(e){}
+    throw Object.assign(new Error(d || ('HTTP ' + res.status)), {status: res.status});
+  }
   return res.status === 204 ? null : res.json();
 }
 
