@@ -4,6 +4,9 @@ from __future__ import annotations
 import io
 import copy
 import tarfile
+import tempfile
+import os
+import shutil
 from pathlib import Path, PurePosixPath
 
 
@@ -36,11 +39,12 @@ def restore_backup(data: bytes, dest: Path):
             safe_extract(tar, dest, only=section)
 
 
-def restore_instance_backup(data: bytes, destinations: dict[str, Path]):
+def restore_instance_backup(data, destinations: dict[str, Path], replace=False):
     """Restore data from an instance backup, including backups of another instance."""
     if not hasattr(tarfile, "data_filter"):
         raise RuntimeError("Update Python to a security-patched version with tarfile.data_filter")
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+    source = io.BytesIO(data) if isinstance(data, bytes) else data
+    with tarfile.open(fileobj=source, mode="r:*") as tar:
         selected = {section: [] for section in destinations}
         roots = set()
         for member in tar.getmembers():
@@ -70,5 +74,15 @@ def restore_instance_backup(data: bytes, destinations: dict[str, Path]):
             dest = destinations[section]
             if dest.is_symlink():
                 raise ValueError("Persistent data root cannot be a symbolic link")
-            dest.mkdir(parents=True, exist_ok=True)
-            tar.extractall(dest.resolve(), members=members, filter="data")
+            if not replace:
+                dest.mkdir(parents=True, exist_ok=True)
+                tar.extractall(dest.resolve(), members=members, filter="data")
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".restore-", dir=dest.parent) as temp:
+                staged = Path(temp) / "data"
+                staged.mkdir()
+                tar.extractall(staged, members=members, filter="data")
+                if dest.exists():
+                    shutil.rmtree(dest)
+                os.replace(staged, dest)

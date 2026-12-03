@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 import urllib.parse
@@ -14,6 +15,8 @@ def repo_key(url):
     p = urllib.parse.urlsplit(url)
     parts = p.path.strip("/").split("/")
     if p.scheme != "https" or p.hostname != "github.com" or p.username or p.password or len(parts) != 2:
+        return None
+    if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) and part not in (".", "..") for part in parts):
         return None
     return (parts[0] + "/" + parts[1].removesuffix(".git")).lower()
 

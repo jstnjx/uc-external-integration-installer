@@ -7,3 +7,5 @@ python-multipart>=0.0.9
 websockets>=15,<17
 PyYAML>=6.0
 cryptography>=44
+paramiko>=3.5
+boto3>=1.35

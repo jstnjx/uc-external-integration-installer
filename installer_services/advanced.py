@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 
@@ -169,11 +170,32 @@ def config_files(root, max_files=2000):
     return {"files": rows, "truncated": False}
 
 
-def read_config(root, relative):
-    path = safe_config_path(root, relative)
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+@contextmanager
+def config_parent(root, relative):
+    # A running integration may replace a directory with a symlink after a
+    # path check. Resolve each component using directory file descriptors.
+    if not isinstance(relative, str) or not relative or "\\" in relative or "\x00" in relative:
+        raise ValueError("Invalid relative file path")
+    parts = relative.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError("Invalid relative file path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(root, flags)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd, parts[-1]
+    finally:
+        os.close(fd)
+
+
+def _read_at(parent, leaf):
+    fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=parent)
     with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode):
             raise ValueError("Not a regular file")
         data = stream.read(MAX_FILE + 1)
     if len(data) > MAX_FILE or b"\0" in data:
@@ -182,7 +204,13 @@ def read_config(root, relative):
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("Only UTF-8 text files are editable") from exc
-    return {"path": relative, "content": text, "etag": hashlib.sha256(data).hexdigest()}
+    return text, hashlib.sha256(data).hexdigest(), st
+
+
+def read_config(root, relative):
+    with config_parent(root, relative) as (parent, leaf):
+        text, etag, _ = _read_at(parent, leaf)
+    return {"path": relative, "content": text, "etag": etag}
 
 
 def validate_text(relative, content):
@@ -205,24 +233,27 @@ def validate_text(relative, content):
 
 
 def write_config(root, relative, content, etag):
-    path = safe_config_path(root, relative)
-    old = read_config(root, relative)
-    if old["etag"] != etag:
-        raise ValueError("Configuration changed since opening it; reload before saving")
     data = validate_text(relative, content)
-    st = path.stat()
-    fd, tmp = tempfile.mkstemp(prefix=".uc-edit-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            os.fchown(stream.fileno(), st.st_uid, st.st_gid)
-            os.fchmod(stream.fileno(), stat.S_IMODE(st.st_mode))
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    with config_parent(root, relative) as (parent, leaf):
+        _, old_etag, st = _read_at(parent, leaf)
+        if old_etag != etag:
+            raise ValueError("Configuration changed since opening it; reload before saving")
+        tmp = ".uc-edit-" + os.urandom(8).hex()
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                os.fchown(stream.fileno(), st.st_uid, st.st_gid)
+                os.fchmod(stream.fileno(), stat.S_IMODE(st.st_mode))
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
+            os.fsync(parent)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=parent)
+            except FileNotFoundError:
+                pass
     return hashlib.sha256(data).hexdigest()
 
 

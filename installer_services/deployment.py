@@ -226,7 +226,8 @@ def recover(journal, paths, lookup, restore_record, remote_verify, job, verify_r
 
 def deploy(*, journal_root, job, instance_id, previous, existing, paths,
            baseline, lookup, prepare, create, verify, commit_record,
-           restore_record, remote_verify, prior_ready=False, verify_restored=None):
+           restore_record, remote_verify, prior_ready=False, verify_restored=None,
+           snapshot_callback=None):
     """Perform replacement, or restore old container, files, state and URLs."""
     if existing is not None:
         existing.reload()
@@ -239,6 +240,8 @@ def deploy(*, journal_root, job, instance_id, previous, existing, paths,
             _stop(existing)
         job.stage(65, "Snapshotting persistent configuration")
         journal.capture(paths)
+        if snapshot_callback and previous:
+            snapshot_callback(journal)
         if existing is not None:
             existing.rename(f"{instance_id}-rollback-{job.id}")
         prepare()

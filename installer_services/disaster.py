@@ -27,7 +27,7 @@ HEADER_SIZE = len(MAGIC) + 16 + 12
 TAG_SIZE = 16
 FILENAME = re.compile(r"uc-disaster-\d{8}T\d{6}Z-[a-f0-9]{8}\.ucbackup\Z")
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}\Z")
-FILES = {"state.json", "settings.json", "remotes.json", "alerts.json", "repository-credentials.json", "recovery-policies.json"}
+FILES = {"state.json", "settings.json", "remotes.json", "alerts.json", "repository-credentials.json", "recovery-policies.json", "backup-destination.json"}
 TREES = {"config", "integration-data", "apps"}
 
 
@@ -145,7 +145,7 @@ def schedule_due(value, now=None):
     now = time.time() if now is None else now
     return (value.get("enabled") and bool(value.get("passphrase"))
             and now >= value.get("last_success", 0) + value.get("interval_hours", 24)*3600
-            and now >= value.get("last_attempt", 0) + 300)
+            and now >= value.get("last_attempt", 0) + 1800)
 
 
 def resume_frozen(path, lookup):
@@ -172,7 +172,7 @@ def resume_frozen(path, lookup):
 
 def create_backup(root, freeze_path, records, files, trees, client, lookup, password, job):
     """Export immutable Docker images, then gracefully stop running containers for data capture."""
-    if not 12 <= len(password) <= 1024:
+    if not isinstance(password, str) or not 12 <= len(password) <= 1024:
         raise ValueError("Backup passphrase must contain 12–1024 characters")
     root = private_dir(root)
     if Path(freeze_path).exists():
@@ -237,7 +237,17 @@ def create_backup(root, freeze_path, records, files, trees, client, lookup, pass
                         continue
                     if path.is_symlink():
                         raise ValueError("Backup data root cannot be a symbolic link")
-                    tar.add(path, arcname=name)
+                    def backup_filter(member):
+                        root_name = PurePosixPath(member.name).parts[0]
+                        if member.issym():
+                            target = PurePosixPath(member.linkname)
+                            resolved = os.path.normpath(str(PurePosixPath(member.name).parent / target))
+                            if target.is_absolute() or (resolved != root_name and not resolved.startswith(root_name + "/")):
+                                raise ValueError("Backup includes a symbolic link escaping its data tree")
+                        if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+                            return None
+                        return member
+                    tar.add(path, arcname=name, filter=backup_filter)
                 # Docker image tar files are added after metadata; no secrets are written outside the private work directory.
                 for image_id, path in exported.items():
                     tar.add(path, arcname="images/" + image_id[7:] + ".tar", recursive=False)
@@ -333,6 +343,11 @@ def recover_import(data_dir):
     root = Path(data_dir) / ".disaster-import"
     journal = root / "journal.json"
     if not journal.exists():
+        if root.exists():
+            old = root / "old"
+            if old.exists() and any(old.iterdir()):
+                raise RuntimeError("Import journal missing while original files remain")
+            shutil.rmtree(root)
         return
     data = json.loads(journal.read_text())
     if data["phase"] != "committed":
@@ -359,7 +374,7 @@ def import_fresh(data_dir, staging, names, manifest):
     root.mkdir(mode=0o700)
     (root / "old").mkdir(mode=0o700)
     atomic_json(staging / "restore-manifest.json", manifest)
-    names = [name for name in names if (staging / name).exists() and name != "state.json"]
+    names = sorted(name for name in names if (staging / name).exists() and name != "state.json")
     names = [*names, "restore-manifest.json", "state.json"]
     original = {name:(data_dir / name).exists() for name in names}
     journal = root / "journal.json"
