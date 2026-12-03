@@ -2,18 +2,27 @@
 import ast
 import re
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SOURCE = Path(__file__).resolve().parents[1] / "uc_installer.py"
-NAMES = {"_vkey", "version_gt", "update_policy", "update_due", "compute_update", "registry_versions", "version_selection"}
-tree = ast.parse(SOURCE.read_text())
-ns = {"re": re, "datetime": datetime, "timezone": timezone, "Any": Any}
-exec(compile(ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in NAMES], type_ignores=[]), str(SOURCE), "exec"), ns)
+import os
+import tempfile
+os.environ["UC_INSTALLER_DISABLE_BACKGROUND"] = "1"
+if "UC_INSTALLER_DATA" not in os.environ:
+    _test_data = tempfile.TemporaryDirectory()
+    os.environ["UC_INSTALLER_DATA"] = _test_data.name
+import uc_installer
+ns = vars(uc_installer)
 
 
 class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        p = patch.dict(ns)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_version_selection_distinguishes_resolved_release(self):
         mode = ns["version_selection"]
         self.assertEqual(mode({"version": "v1.2.0", "version_selection": "latest"}), "latest")

@@ -6,14 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-SOURCE = Path(__file__).resolve().parents[1] / "uc_installer.py"
-tree = ast.parse(SOURCE.read_text())
-ns = {"socket": socket, "time": time, "shutil": __import__("shutil"),
-      "subprocess": __import__("subprocess")}
-names = {"_host_port_bound", "_wait_for_port_release"}
-exec(compile(ast.Module(body=[node for node in tree.body
-    if isinstance(node, ast.FunctionDef) and node.name in names],
-    type_ignores=[]), str(SOURCE), "exec"), ns)
+from installer_services import docker_runtime
+ns = vars(docker_runtime)
 
 
 class PortTests(unittest.TestCase):

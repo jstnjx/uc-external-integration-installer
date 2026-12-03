@@ -11,20 +11,14 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-SOURCE = Path(__file__).resolve().parents[1] / "uc_installer.py"
-tree = ast.parse(SOURCE.read_text())
-names = {"IntegrationSetupStartBody", "IntegrationSetupInputBody",
-         "_integration_setup_target", "_integration_setup_request",
-         "_integration_setup_metadata", "_integration_setup_response",
-         "api_integration_setup_metadata", "api_integration_setup_start",
-         "api_integration_setup_status", "api_integration_setup_input",
-         "api_integration_setup_keepalive", "api_integration_setup_abort"}
-nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
-for node in nodes:
-    node.decorator_list = []
-ns = {"HTTPException": HTTPException, "JSONResponse": JSONResponse, "BaseModel": BaseModel,
-      "httpx": httpx, "urllib": urllib}
-exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), ns)
+import os
+import tempfile
+os.environ["UC_INSTALLER_DISABLE_BACKGROUND"] = "1"
+if "UC_INSTALLER_DATA" not in os.environ:
+    _test_data = tempfile.TemporaryDirectory()
+    os.environ["UC_INSTALLER_DATA"] = _test_data.name
+import uc_installer
+ns = vars(uc_installer)
 
 
 class NativeSetupTests(unittest.TestCase):

@@ -45,6 +45,17 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Res
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dashboard_cache import Snapshot
+from installer_services.registry import RegistryService
+from installer_services.updates import (VersionService, _vkey, version_gt, version_selection,
+                                        update_policy, update_due, registry_versions,
+                                        compute_update as _compute_update)
+from installer_services.remote import (_mask, parse_address, detect_host_ip, remote_request,
+                                      remote_all_drivers, _driver_url_port, _driver_is_ours)
+from installer_services.docker_runtime import (get_docker, docker_available, _container_for,
+                                               _host_port_bound, _wait_for_port_release,
+                                               _tcp_port_accepting, _verify_container_started)
+from installer_services.setup import setup_request, setup_metadata
+from installer_services.backup import backup_archive
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -515,110 +526,6 @@ def save_remotes(data: dict[str, Any]) -> None:
     _request_snapshots("remotes", "overview", "diagnostics")
 
 
-def _mask(remote: dict[str, Any]) -> dict[str, Any]:
-    """Public view of a remote — never leak the PIN or API key."""
-    return {
-        "id": remote["id"],
-        "name": remote.get("name"),
-        "scheme": remote.get("scheme", "http"),
-        "host": remote.get("host"),
-        "port": remote.get("port"),
-        "username": remote.get("username", "web-configurator"),
-        "has_pin": bool(remote.get("pin")),
-        "has_api_key": bool(remote.get("api_key")),
-        "verify_tls": remote.get("verify_tls", False),
-        "advertise_ip": remote.get("advertise_ip", ""),
-    }
-
-
-def parse_address(addr: str) -> tuple[str, str, int]:
-    addr = (addr or "").strip()
-    if not re.match(r"^https?://", addr):
-        addr = "http://" + addr
-    u = urllib.parse.urlparse(addr)
-    scheme = u.scheme or "http"
-    host = u.hostname or ""
-    port = u.port or (443 if scheme == "https" else 80)
-    return scheme, host, port
-
-
-def detect_host_ip(target_host: str) -> str | None:
-    """Local IP on the interface that routes to the remote (for driver_url)."""
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(1.0)
-        s.connect((target_host, 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return None
-
-
-def remote_request(remote: dict[str, Any], method: str, path: str,
-                   json_body: Any = None, timeout: float = 15.0) -> httpx.Response:
-    base = f"{remote.get('scheme', 'http')}://{remote['host']}:{remote['port']}/api"
-    headers = {}
-    auth = None
-    if remote.get("api_key"):
-        headers["Authorization"] = f"Bearer {remote['api_key']}"
-    else:
-        auth = httpx.BasicAuth(
-            remote.get("username") or "web-configurator", remote.get("pin", "")
-        )
-    return httpx.request(
-        method, base + path, json=json_body, auth=auth, headers=headers,
-        timeout=timeout, verify=remote.get("verify_tls", False),
-    )
-
-
-def remote_all_drivers(remote: dict[str, Any], driver_type: str | None = None,
-                       timeout: float = 10.0, strict: bool = False) -> list[dict[str, Any]]:
-    """Fetch the remote's full driver list.
-
-    GET /intg/drivers defaults to limit=10, so an unpaginated call only returns
-    the first 10 (which are the pre-installed LOCAL drivers) and hides EXTERNAL
-    drivers we register. Page through with the max limit until we've collected
-    Pagination-Count items.
-    """
-    out: list[dict[str, Any]] = []
-    page = 1
-    while page <= 30:  # hard safety cap
-        path = f"/intg/drivers?limit=100&page={page}"
-        if driver_type:
-            path += f"&driver_type={driver_type}"
-        r = remote_request(remote, "GET", path, timeout=timeout)
-        if r.status_code >= 400:
-            if strict:
-                r.raise_for_status()
-            break
-        try:
-            data = r.json()
-        except Exception:  # noqa: BLE001
-            if strict:
-                raise
-            break
-        if not isinstance(data, list):
-            if strict:
-                raise ValueError("Invalid driver list")
-            break
-        if not data:
-            if strict and r.headers.get("Pagination-Count") and len(out) < int(r.headers["Pagination-Count"]):
-                raise RuntimeError("Incomplete driver list")
-            break
-        out.extend(data)
-        try:
-            total = int(r.headers.get("Pagination-Count", len(out)))
-        except (TypeError, ValueError):
-            total = len(out)
-        if len(out) >= total:
-            break
-        page += 1
-    if strict and page > 30:
-        raise RuntimeError("Driver pagination limit exceeded")
-    return out
-
-
 def build_driver_payload(entry: dict[str, Any], rec: dict[str, Any],
                          advertise_ip: str, port: int) -> dict[str, Any]:
     # instance-specific driver_id/name so multiple instances register distinctly
@@ -646,51 +553,12 @@ def build_driver_payload(entry: dict[str, Any], rec: dict[str, Any],
 # Registry client
 # ---------------------------------------------------------------------------
 
-_registry_cache: dict[str, Any] | None = None
-_registry_lock = threading.Lock()
-_registry_fetched = 0.0
-_registry_source = ""
-_registry_error = None
-_REGISTRY_TTL = 300
+_registry_service = RegistryService(REGISTRY_CACHE, registry_url_val, load_settings)
 
 
 def fetch_registry(force: bool = False) -> dict[str, Any]:
-    global _registry_cache, _registry_fetched, _registry_source, _registry_error
-    with _registry_lock:
-        url = registry_url_val()
-        now = time.monotonic()
-        if _registry_cache is not None and _registry_source == url and not force and now - _registry_fetched < _REGISTRY_TTL:
-            return _registry_cache
-        headers = {"Accept": "application/json", "Cache-Control": "no-cache"}
-        key = load_settings().get("registry_api_key")
-        parsed = urllib.parse.urlparse(url)
-        if key and parsed.scheme == "https" and parsed.hostname == "unfolded.tools":
-            headers["X-API-Key"] = key
-        try:
-            resp = httpx.get(url, headers=headers, timeout=20.0, follow_redirects=False)
-            resp.raise_for_status()
-            data = resp.json()
-            if not isinstance(data, dict) or not isinstance(data.get("integrations"), list):
-                raise ValueError("Invalid integration registry response")
-            tmp = REGISTRY_CACHE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data))
-            tmp.replace(REGISTRY_CACHE)
-            _registry_cache, _registry_source = data, url
-            _registry_error = None
-        except Exception as exc:
-            _registry_error = type(exc).__name__
-            if force:
-                raise HTTPException(502, "Registry refresh failed; retained last known registry") from exc
-            if _registry_cache is None and REGISTRY_CACHE.exists():
-                _registry_cache = json.loads(REGISTRY_CACHE.read_text())
-                _registry_source = url
-            if _registry_cache is None or _registry_source != url:
-                raise
-            # Retry a failed refresh in one minute, not once per request.
-            _registry_fetched = now - _REGISTRY_TTL + 60
-            return _registry_cache
-        _registry_fetched = now
-        return _registry_cache
+    return _registry_service.fetch(force)
+
 
 def find_integration(integration_id: str) -> dict[str, Any] | None:
     data = fetch_registry()
@@ -1058,10 +926,6 @@ def image_candidate_for_entry(entry: dict[str, Any], tag: str = "latest") -> str
 
 # ---- integration versions (GitHub releases / tags) -------------------------
 
-_versions_cache: dict[str, dict[str, Any]] = {}
-_versions_lock = threading.Lock()
-_VERSIONS_TTL = 300  # 1 hour — GitHub's unauthenticated API is rate-limited
-
 
 def github_headers() -> dict[str, str]:
     headers = {"User-Agent": "uc-external-integration-installer",
@@ -1101,159 +965,22 @@ def _fetch_repo_versions(owner: str, repo: str) -> list[dict[str, Any]]:
         raise
 
 
-def registry_versions(entry: dict[str, Any]) -> list[dict[str, Any]]:
-    versions = entry.get("versions")
-    if not isinstance(versions, dict):
-        return []
-    out = []
-    for channel, pre in (("release", False), ("pre_release", True)):
-        for row in versions.get(channel) or []:
-            if isinstance(row, dict):
-                tag = row.get("tag_name") or row.get("tag") or row.get("version")
-                if tag:
-                    out.append({"tag": str(tag), "published_at": row.get("published_at"),
-                                "prerelease": pre})
-    return sorted(out, key=lambda x: (_vkey(x["tag"]), x.get("published_at") or ""), reverse=True)
+_version_service = VersionService(owner_repo, fetch_registry, lambda: _registry_service.error, _fetch_repo_versions)
 
 
 def repo_versions(repo: str) -> list[dict[str, Any]]:
-    owner, name = owner_repo(repo)
-    if not owner or not name:
-        return []
-    key = f"{owner}/{name}".lower()
-    try:
-        data = fetch_registry()
-        for entry in data.get("integrations", []):
-            eo, en = owner_repo(entry.get("repository") or "")
-            if f"{eo}/{en}".lower() == key:
-                rows = registry_versions(entry)
-                if (rows or data.get("versions_complete") is True) and not _registry_error:
-                    return rows
-                if rows:
-                    # Keep registry results as a fallback if GitHub is rate limited.
-                    with _versions_lock:
-                        if key not in _versions_cache:
-                            _versions_cache[key] = {"ts": 0, "items": rows}
-                break
-    except Exception:
-        pass
-    now = time.monotonic()
-    with _versions_lock:
-        cached = _versions_cache.get(key)
-        if cached and now - cached["ts"] < _VERSIONS_TTL:
-            return cached["items"]
-        try:
-            items = _fetch_repo_versions(owner, name)
-        except Exception:
-            return cached["items"] if cached else []
-        _versions_cache[key] = {"ts": now, "items": items}
-        return items
-
-def _vkey(tag: str) -> tuple:
-    # Numeric release components, then pre-release stage and number.
-    m = re.search(r"(\d+(?:\.\d+){0,3})(?:[-.]?(alpha|beta|rc|pre|dev)[.-]?(\d*)?)?", tag or "", re.I)
-    if not m:
-        return (0, 0, 0, 0, 0, 0)
-    nums = [int(n) for n in m.group(1).split(".")]
-    stage = {None: 5, "dev": 0, "alpha": 1, "beta": 2, "pre": 3, "rc": 4}
-    return (*((nums + [0]*4)[:4]), stage[m.group(2).lower() if m.group(2) else None], int(m.group(3) or 0))
-
-
-def version_gt(a: str, b: str) -> bool:
-    return _vkey(a) > _vkey(b)
-
-
-def update_policy(rec: dict[str, Any]) -> dict[str, Any]:
-    return rec.get("update_policy") or {"mode": "stable" if rec.get("auto_update") else "notify",
-                                        "delay_days": 0, "maintenance_window": ""}
-
-
-def version_selection(rec: dict[str, Any]) -> str:
-    """Distinguish a user's selection from the resolved installed release."""
-    mode = rec.get("version_selection")
-    if mode in ("latest", "pinned", "unknown"):
-        return mode
-    # Old records do not distinguish explicitly selected tags from Latest.
-    return "latest" if rec.get("version") == "latest" else "unknown"
+    return _version_service.versions(repo)
 
 
 def compute_update(rec: dict[str, Any], versions=None) -> dict[str, Any]:
-    installed = rec.get("version") or "latest"
-    policy = update_policy(rec)
     if versions is None:
         versions = repo_versions(rec.get("repository") or "")
-    candidates = [v for v in versions if policy.get("mode") == "prerelease" or not v.get("prerelease")]
-    latest = max(candidates, key=lambda v: _vkey(v["tag"]), default=None)
-    tag = latest["tag"] if latest else None
-    available = bool(tag and installed != "latest" and version_gt(tag, installed))
-    if tag and installed == "latest":
-        # Legacy floating installs: only update when release publication is newer
-        # than the last successful deployment, never on every scheduler pass.
-        try:
-            available = datetime.fromisoformat(latest["published_at"].replace("Z", "+00:00")) > datetime.fromisoformat((rec.get("updated_at") or rec["installed_at"]).replace("Z", "+00:00"))
-        except (KeyError, TypeError, ValueError, AttributeError):
-            available = False
-    return {"installed_version": installed, "latest_version": tag,
-            "update_available": available, "published_at": latest.get("published_at") if latest else None}
+    return _compute_update(rec, versions)
 
-
-def update_due(policy: dict[str, Any], update: dict[str, Any], now: datetime | None = None) -> bool:
-    if policy.get("mode") not in {"stable", "prerelease", "scheduled"} or not update.get("update_available"):
-        return False
-    if policy["mode"] != "scheduled":
-        return True
-    now = now or datetime.now().astimezone()
-    delay = int(policy.get("delay_days") or 0)
-    if delay:
-        try:
-            published = datetime.fromisoformat(update["published_at"].replace("Z", "+00:00"))
-            if (now - published).total_seconds() < delay * 86400:
-                return False
-        except (KeyError, TypeError, ValueError, AttributeError):
-            return False
-    window = policy.get("maintenance_window") or ""
-    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d", window):
-        return False
-    start, end = window.split("-")
-    if start == end:
-        return False
-    clock = now.strftime("%H:%M")
-    return start <= clock < end if start < end else clock >= start or clock < end
 
 # ---------------------------------------------------------------------------
 # Docker layer (lazy — the service still starts without a running daemon)
 # ---------------------------------------------------------------------------
-
-_docker_client = None
-_docker_lock = threading.Lock()
-
-
-def get_docker():
-    global _docker_client
-    with _docker_lock:
-        if _docker_client is None:
-            import docker  # imported lazily so the app starts without docker
-
-            _docker_client = docker.from_env()
-        return _docker_client
-
-
-def docker_available() -> bool:
-    try:
-        get_docker().ping()
-        return True
-    except Exception:
-        return False
-
-
-def _container_for(integration_id: str):
-    import docker
-
-    try:
-        return get_docker().containers.get(integration_id)
-    except docker.errors.NotFound:
-        return None
-
 
 def base_environment(port: int, entrypoint: str | None,
                      entry: dict[str, Any] | None = None) -> dict[str, str]:
@@ -1275,46 +1002,6 @@ def base_environment(port: int, entrypoint: str | None,
         env["UC_ENTRYPOINT"] = entrypoint
         env["PYTHONPATH"] = "/app"
     return env
-
-
-def _host_port_bound(port: int) -> bool:
-    """Check for a conflicting bind, ignoring reusable TCP TIME_WAIT sockets."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.bind(("0.0.0.0", int(port)))
-            # listen() also detects sockets sharing SO_REUSEADDR that have
-            # bound but have not yet started listening.
-            sock.listen(1)
-            return False
-        except OSError:
-            return True
-
-
-def _wait_for_port_release(port: int, job, timeout: float = 25.0) -> None:
-    """Allow Docker shutdown and host-network socket cleanup before replacing."""
-    deadline = time.monotonic() + timeout
-    if not _host_port_bound(port):
-        return
-    job.log(f"Waiting for TCP port {port} to become available ...")
-    while time.monotonic() < deadline:
-        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
-        if not _host_port_bound(port):
-            job.log(f"TCP port {port} released")
-            return
-    # Never terminate an unrelated service to claim its port.
-    if shutil.which("ss"):
-        try:
-            result = subprocess.run(["ss", "-ltnp", "sport", "=", f":{port}"],
-                                    capture_output=True, text=True, timeout=5)
-            if result.stdout.strip():
-                job.log("Host TCP listeners:")
-                for line in result.stdout.splitlines():
-                    job.log(line)
-        except (OSError, subprocess.SubprocessError) as exc:
-            job.log(f"Could not inspect listeners: {exc}")
-    raise RuntimeError(f"TCP port {port} remains unavailable after {timeout:g}s; "
-                       f"inspect with sudo ss -ltnp 'sport = :{port}'")
 
 
 def _port_free(port: int, exclude: str | None = None) -> bool:
@@ -2290,108 +1977,6 @@ def _runtime_volumes(entry: dict[str, Any], instance_id: str, image: str,
     return volumes
 
 
-def _startup_logs(container) -> str:
-    try:
-        data = container.logs(tail=80, stdout=True, stderr=True)
-        if isinstance(data, bytes):
-            return data.decode("utf-8", errors="replace").strip()
-        return str(data).strip()
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def _tcp_port_accepting(port: int) -> bool:
-    """Return True once the integration has opened its host-network TCP port."""
-    try:
-        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.35):
-            return True
-    except OSError:
-        return False
-
-
-def _verify_container_started(
-    container, job: Job, port: int, timeout: float = 18.0, stable_for: float = 3.0
-) -> None:
-    """Fail only when a container exits or keeps restart-looping.
-
-    Docker's ``RestartCount`` is historical. A driver can restart a few times
-    during initialization and then remain healthy; treating any count above one
-    as a permanent failure produced false negatives such as
-    ``status=running, restarts=4``. Stability is now measured by an unchanged
-    restart count plus a listening TCP socket.
-    """
-    deadline = time.time() + timeout
-    stable_since: float | None = None
-    last_status = "created"
-    last_restart_count: int | None = None
-    restart_count = 0
-
-    while time.time() < deadline:
-        container.reload()
-        now = time.time()
-        last_status = str(container.status or "unknown")
-        restart_count = int(container.attrs.get("RestartCount", 0) or 0)
-
-        if last_restart_count is not None and restart_count != last_restart_count:
-            job.log(
-                f"Container restarted during startup ({last_restart_count} -> {restart_count}); "
-                "waiting for it to stabilize ..."
-            )
-            stable_since = None
-
-        if last_status == "running":
-            if stable_since is None:
-                stable_since = now
-            if now - stable_since >= stable_for and _tcp_port_accepting(port):
-                if restart_count:
-                    job.log(
-                        f"Container startup check passed after {restart_count} transient restart"
-                        f"{'s' if restart_count != 1 else ''}"
-                    )
-                else:
-                    job.log("Container startup check passed")
-                return
-        else:
-            stable_since = None
-
-        last_restart_count = restart_count
-        time.sleep(0.4)
-
-    container.reload()
-    last_status = str(container.status or last_status)
-    restart_count = int(container.attrs.get("RestartCount", restart_count) or 0)
-    state = container.attrs.get("State", {}) or {}
-    exit_code = state.get("ExitCode")
-    state_error = str(state.get("Error") or "").strip()
-    oom_killed = bool(state.get("OOMKilled", False))
-
-    logs = _startup_logs(container)
-    if logs:
-        job.log("Container startup failed. Last container output:")
-        for line in logs.splitlines()[-80:]:
-            job.log(f"  {line}")
-    container_name = str(getattr(container, "name", "") or getattr(container, "id", "unknown"))
-    job.log(f"Failed container preserved for diagnostics: {container_name}")
-    job.log(f"Inspect it with: docker logs --tail 200 {container_name}")
-    details = [f"status={last_status}", f"restarts={restart_count}"]
-    # State.ExitCode is zero while a container is currently running and therefore
-    # says nothing about the preceding failed attempts. Only report it for a
-    # stopped container.
-    if last_status != "running" and exit_code is not None:
-        details.append(f"exit_code={exit_code}")
-    elif last_status == "running" and not _tcp_port_accepting(port):
-        details.append(f"port_{port}=not_listening")
-    if oom_killed:
-        details.append("oom_killed=true")
-    if state_error:
-        details.append(f"docker_error={state_error}")
-    if last_status == "running":
-        reason = "container did not become ready"
-    else:
-        reason = "container did not remain running"
-    raise RuntimeError(f"{reason} ({', '.join(details)})")
-
-
 def _run_container(
     entry: dict[str, Any], instance_id: str, ordinal: int, image: str, source: str,
     port: int, extra_env: dict[str, str], entrypoint: str | None, job: Job,
@@ -3177,7 +2762,7 @@ def _registry_view(data):
         "version": data.get("version"),
         "last_updated": data.get("last_updated"),
         "versions_complete": data.get("versions_complete"),
-        "stale": bool(_registry_error),
+        "stale": bool(_registry_service.error),
         "categories": list(cats.values()),
         "developers": devs,
         "integrations": items,
@@ -3774,34 +3359,6 @@ def _remote_drivers(remote: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
-def _driver_url_port(url: str) -> str | None:
-    m = re.search(r":(\d+)(?:/|$)", url or "")
-    return m.group(1) if m else None
-
-
-def _driver_is_ours(
-    d: dict[str, Any], rec: dict[str, Any], expected_url: str | None = None
-) -> bool:
-    """Identify the external registration belonging to an installed instance.
-
-    When the expected URL is known, compare the full URL rather than only the
-    port. This deliberately distinguishes ``ws://host:8008`` from
-    ``ws://host:8008/ws`` so stale Home Assistant registrations are not shown
-    as healthy after upgrading the installer.
-    """
-    if not isinstance(d, dict) or d.get("driver_id") != rec.get("driver_id"):
-        return False
-    url = str(d.get("driver_url") or "")
-    if url and expected_url:
-        return url == expected_url
-    recport = str(rec.get("port") or "")
-    if url:
-        # Fallback used only when the caller cannot determine the advertised URL.
-        return bool(recport) and _driver_url_port(url) == recport
-    # no url in the listing → only trust an explicitly EXTERNAL type (never CUSTOM/LOCAL)
-    return (d.get("driver_type") or "").upper() == "EXTERNAL"
-
-
 def refresh_remote_registrations(previous, current, entry, job, only_remote=None):
     """Reconnect matching external registrations without deleting configured entities."""
     for rid, remote in load_remotes().get("remotes", {}).items():
@@ -4172,45 +3729,16 @@ def _integration_setup_target(rid: str, instance_id: str):
 
 
 def _integration_setup_request(remote, method, path, body=None, missing_ok=False):
-    """Call only the selected Remote. Never send its credentials to the client."""
-    try:
-        response = remote_request(remote, method, path, json_body=body, timeout=25.0)
-    except httpx.RequestError:
-        raise HTTPException(502, "Could not reach the Remote Core API")
-    if response.status_code == 404 and missing_ok:
-        return None
-    if response.status_code >= 400:
-        # Remote authentication is distinct from installer authentication.
-        if response.status_code in (401, 403):
-            raise HTTPException(502, "Remote authentication failed; check its saved PIN or API key")
-        detail = f"Remote Core API returned HTTP {response.status_code}"
-        try:
-            error = response.json()
-            if isinstance(error, dict):
-                msg = error.get("message") or error.get("detail")
-                if isinstance(msg, str):
-                    detail += ": " + msg[:500]
-        except ValueError:
-            pass
-        raise HTTPException(response.status_code if 400 <= response.status_code < 500 else 502, detail)
-    if response.status_code == 204 or not response.content:
-        return {}
-    try:
-        return response.json()
-    except ValueError:
-        raise HTTPException(502, "Invalid response from Remote Core API")
+    return setup_request(remote_request, remote, method, path, body, missing_ok)
+
+
+def _expected_driver_url(remote, rec):
+    advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
+    return build_driver_payload(entry_from_record(rec), rec, advertise, int(rec.get("port") or 0))["driver_url"] if advertise else None
 
 
 def _integration_setup_metadata(remote, rec, driver_id):
-    path = "/intg/drivers/" + urllib.parse.quote(driver_id, safe="")
-    driver = _integration_setup_request(remote, "GET", path, missing_ok=True)
-    if driver is None:
-        raise HTTPException(409, "Register this integration on the selected Remote first")
-    advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
-    expected = build_driver_payload(entry_from_record(rec), rec, advertise, int(rec.get("port") or 0))["driver_url"] if advertise else None
-    if not isinstance(driver, dict) or str(driver.get("driver_type") or "").upper() not in ("", "EXTERNAL") or not _driver_is_ours(driver, rec, expected):
-        raise HTTPException(409, "The registered driver does not match this installed instance; check its registration")
-    return driver
+    return setup_metadata(_integration_setup_request, _expected_driver_url, _driver_is_ours, remote, rec, driver_id)
 
 
 def _integration_setup_response(data):
@@ -4598,15 +4126,8 @@ def api_events(limit: int = 100) -> dict[str, Any]:
 
 @app.get("/api/backup", dependencies=[Depends(require_token)])
 def api_backup():
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        if STATE_FILE.exists():
-            tar.add(str(STATE_FILE), arcname="state.json")
-        if CONFIG_DIR.exists():
-            tar.add(str(CONFIG_DIR), arcname="config")
-        if RUNTIME_DATA_DIR.exists():
-            tar.add(str(RUNTIME_DATA_DIR), arcname="integration-data")
-    buf.seek(0)
+    buf = backup_archive({"state.json": STATE_FILE, "config": CONFIG_DIR,
+                          "integration-data": RUNTIME_DATA_DIR})
     fn = "uc-installer-backup-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".tar.gz"
     return StreamingResponse(
         buf, media_type="application/gzip",
@@ -4635,18 +4156,10 @@ def api_instance_backup(instance_id: str):
     rec = load_state()["integrations"].get(instance_id)
     if rec is None:
         raise HTTPException(404, "Instance is not installed")
-    cfg = CONFIG_DIR / instance_id
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        meta = json.dumps(rec, indent=2).encode()
-        ti = tarfile.TarInfo(f"{instance_id}/instance.json"); ti.size = len(meta)
-        tar.addfile(ti, io.BytesIO(meta))
-        if cfg.exists():
-            tar.add(str(cfg), arcname=f"{instance_id}/config")
-        runtime_data = RUNTIME_DATA_DIR / instance_id
-        if runtime_data.exists():
-            tar.add(str(runtime_data), arcname=f"{instance_id}/integration-data")
-    buf.seek(0)
+    buf = backup_archive({
+        f"{instance_id}/config": CONFIG_DIR / instance_id,
+        f"{instance_id}/integration-data": RUNTIME_DATA_DIR / instance_id,
+    }, {f"{instance_id}/instance.json": json.dumps(rec, indent=2).encode()})
     fn = f"{instance_id}-backup-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".tar.gz"
     return StreamingResponse(
         buf, media_type="application/gzip",
@@ -4930,10 +4443,8 @@ def api_post_setup(body: SetupBody) -> dict[str, Any]:
         with _self_update_cache_lock:
             _self_update_cache.clear()
     if any(k in patch for k in ("registry_url", "registry_api_key", "github_token")):
-        global _registry_fetched
-        _registry_fetched = 0
-        with _versions_lock:
-            _versions_cache.clear()
+        _registry_service.invalidate()
+        _version_service.invalidate()
     if body.webhook is not None or body.events is not None:
         cur = load_alert_settings()
         save_alert_settings(
@@ -5060,7 +4571,7 @@ def _collect_version_snapshot():
     # The complete unfolded.tools catalog supplies release metadata in bulk.
     # Only installed/custom or explicitly requested missing repositories use
     # GitHub fallback; do not query hundreds of repos on startup.
-    registry = _registry_cache or {}
+    registry = _registry_service.cache or {}
     if not registry:
         try:
             registry = json.loads(REGISTRY_CACHE.read_text())
@@ -5173,7 +4684,7 @@ def api_versions(integration_id: str):
     if data is None:
         # Registry data is already cached locally, including releases. Read it
         # directly while the fallback collector works on other integrations.
-        raw = _registry_cache or {}
+        raw = _registry_service.cache or {}
         entry = next((e for e in raw.get("integrations",[]) if e.get("id")==integration_id),None)
         if entry:
             rows = registry_versions(entry)
@@ -5326,7 +4837,7 @@ def index():
 # Entrypoint
 # ---------------------------------------------------------------------------
 
-registry_commit()  # warm the registry-commit cache in the background
+
 
 # Adopt any orphaned managed containers into state on startup.
 def _startup_reconcile():
@@ -5336,12 +4847,11 @@ def _startup_reconcile():
     except Exception:
         pass
 
-threading.Thread(target=_startup_reconcile, daemon=True).start()
-_start_snapshot_workers()
-
-# Health-transition + update-available monitor (records events; notifies when a
-# webhook is configured via the GUI or UC_INSTALLER_ALERT_WEBHOOK).
-threading.Thread(target=_alert_monitor, daemon=True).start()
+if os.environ.get("UC_INSTALLER_DISABLE_BACKGROUND") != "1":
+    registry_commit()
+    threading.Thread(target=_startup_reconcile, daemon=True).start()
+    _start_snapshot_workers()
+    threading.Thread(target=_alert_monitor, daemon=True).start()
 
 if __name__ == "__main__":
     import uvicorn

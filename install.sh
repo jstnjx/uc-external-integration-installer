@@ -35,7 +35,7 @@ if [ "${LOCAL_INSTALL:-0}" = "1" ]; then
   SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   echo "==> Installing local files from $SRC_DIR to $PREFIX"
   $SUDO mkdir -p "$PREFIX"
-  $SUDO cp -r "$SRC_DIR/uc_installer.py" "$SRC_DIR/static" "$SRC_DIR/requirements.txt" "$PREFIX/"
+  $SUDO cp -r "$SRC_DIR/uc_installer.py" "$SRC_DIR/dashboard_cache.py" "$SRC_DIR/installer_services" "$SRC_DIR/static" "$SRC_DIR/requirements.txt" "$PREFIX/"
   $SUDO git -C "$PREFIX" init -q 2>/dev/null || true
   $SUDO git -C "$PREFIX" remote add origin "$REPO_URL" 2>/dev/null \
     || $SUDO git -C "$PREFIX" remote set-url origin "$REPO_URL" || true

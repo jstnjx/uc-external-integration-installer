@@ -7,15 +7,14 @@ from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 
-SOURCE = Path(__file__).resolve().parents[1] / "uc_installer.py"
-tree = ast.parse(SOURCE.read_text())
-names = {"_get_remote_or_404", "api_registration_preflight"}
-functions = [node for node in tree.body
-             if isinstance(node, ast.FunctionDef) and node.name in names]
-for node in functions:
-    node.decorator_list = []
-ns = {"Any": Any, "HTTPException": HTTPException}
-exec(compile(ast.Module(body=functions, type_ignores=[]), str(SOURCE), "exec"), ns)
+import os
+import tempfile
+os.environ["UC_INSTALLER_DISABLE_BACKGROUND"] = "1"
+if "UC_INSTALLER_DATA" not in os.environ:
+    _test_data = tempfile.TemporaryDirectory()
+    os.environ["UC_INSTALLER_DATA"] = _test_data.name
+import uc_installer
+ns = vars(uc_installer)
 
 
 class RegistrationPreflightTests(unittest.TestCase):
