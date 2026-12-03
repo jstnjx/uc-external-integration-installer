@@ -59,6 +59,9 @@ from installer_services.setup import SetupService, setup_request, setup_metadata
 from installer_services.backup import backup_archive, restore_backup, restore_instance_backup, safe_extract as _safe_extract
 from installer_services.connectivity import RemoteConnectivity, tcp_probe, websocket_probe, result as connectivity_result
 from installer_services.deployment import atomic_json, deploy, journals, recover
+from installer_services.entities import CoreRead, dependencies, command_definitions, quote, entity_view
+from installer_services.management import matrix, validate_web_ui, discover_web_ui, ReleaseNotes
+from installer_services.batch import Batch
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -1898,6 +1901,7 @@ def _run_container(
         "official": bool(entry.get("official") or external_runtime_profile(entry).get("patch_driver_metadata")),
         "auto_update": prev.get("auto_update", False),
         "update_policy": prev.get("update_policy"),
+        "web_ui": prev.get("web_ui"),
         "installed_at": prev.get("installed_at") or datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -2771,7 +2775,7 @@ def api_install(integration_id: str, body: InstallBody) -> dict[str, str]:
         args=(entry, integration_id, 1, port, body.env, job, body.version or "latest"),
         daemon=True,
     ).start()
-    return {"job_id": job.id}
+    return {"job_id": job.id, "instance_id": integration_id}
 
 
 @app.post("/api/integrations/{integration_id}/add-instance", dependencies=[Depends(require_token)])
@@ -2894,9 +2898,11 @@ def api_restart(instance_id: str):
 
 @app.delete("/api/instances/{instance_id}", dependencies=[Depends(require_token)])
 @serialize_allocation
-def api_remove(instance_id: str, purge: bool = False):
+def api_remove(instance_id: str, purge: bool = False, acknowledge_dependencies: bool = False):
     _ensure_instance_idle(instance_id)
     rec = load_state()["integrations"].get(instance_id, {})
+    if rec.get("driver_id"):
+        _guard_dependencies(rec["driver_id"], load_remotes().get("remotes", {}), acknowledge_dependencies)
     integration_id = rec.get("integration_id", instance_id)
     if docker_available():
         c = _container_for(instance_id)
@@ -3443,13 +3449,13 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
     try:
         existing_driver = next(
             (
-                d for d in remote_all_drivers(remote, timeout=10.0)
+                d for d in remote_all_drivers(remote, timeout=10.0, strict=True)
                 if isinstance(d, dict) and d.get("driver_id") == payload["driver_id"]
             ),
             None,
         )
-    except Exception:  # noqa: BLE001
-        existing_driver = None
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"Could not verify existing Remote registrations ({type(exc).__name__})") from exc
 
     replaced_stale = False
     if existing_driver is not None:
@@ -3471,27 +3477,7 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
                 "already_registered": True,
                 "replaced_stale": False,
             }
-        if not existing_url and existing_type not in ("EXTERNAL", ""):
-            raise HTTPException(
-                409,
-                f"Driver ID {payload['driver_id']} is already used by a {existing_type} driver",
-            )
-        try:
-            delete_response = remote_request(
-                remote, "DELETE", f"/intg/drivers/{payload['driver_id']}", timeout=15.0
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Could not replace stale Remote registration: {exc}")
-        if delete_response.status_code not in (200, 202, 204, 404):
-            raise HTTPException(
-                502,
-                f"Could not replace stale Remote registration: "
-                f"Remote returned {delete_response.status_code}: {(delete_response.text or '')[:300]}",
-            )
-        replaced_stale = True
-        with _remote_drivers_lock:
-            _remote_drivers_cache.pop(rid, None)
-        time.sleep(0.5)
+        raise HTTPException(409, "Driver ID is already registered with a different endpoint. Review it in the Registration matrix and use Repair URL; existing entities will not be deleted.")
 
     post_status: int | None = None
     post_text = ""
@@ -3554,13 +3540,14 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
 
 @app.delete("/api/remotes/{rid}/drivers/{driver_id}", dependencies=[Depends(require_token)])
 @serialize_allocation
-def api_remotes_unregister(rid: str, driver_id: str) -> dict[str, str]:
+def api_remotes_unregister(rid: str, driver_id: str, acknowledge_dependencies: bool = False) -> dict[str, str]:
     for iid, rec in load_state()["integrations"].items():
         if rec.get("driver_id") == driver_id:
             _ensure_instance_idle(iid)
     remote = _get_remote_or_404(rid)
+    _guard_dependencies(driver_id, {rid: remote}, acknowledge_dependencies)
     try:
-        r = remote_request(remote, "DELETE", f"/intg/drivers/{driver_id}", timeout=15.0)
+        r = remote_request(remote, "DELETE", "/intg/drivers/" + quote(driver_id), timeout=15.0)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"Could not reach remote: {exc}")
     if r.status_code in (200, 204):
@@ -3736,6 +3723,315 @@ def api_deployment_recovery(instance_id: str):
     job = new_job("deployment-recovery", instance_id)
     threading.Thread(target=_do_deployment_recovery, args=(instance_id, job), daemon=True).start()
     return {"job_id": job.id, "pending": True}
+
+
+# ---- P1 integration management ------------------------------------------------
+
+def _installed_record(instance_id):
+    rec = load_state()["integrations"].get(instance_id)
+    if not rec:
+        raise HTTPException(404, "Instance is not installed")
+    return rec
+
+
+def _management_core(rid, instance_id, require_match=True):
+    remote = _get_remote_or_404(rid)
+    rec = _installed_record(instance_id)
+    core = CoreRead(remote_request, remote)
+    if not rec.get("driver_id"):
+        raise HTTPException(409, "Integration has no driver ID")
+    try:
+        driver = core.driver(rec["driver_id"])
+    except Exception as exc:
+        raise HTTPException(502, f"Remote Core API unavailable ({type(exc).__name__})")
+    if driver is None:
+        raise HTTPException(409, "Register this integration on the Remote first")
+    expected = _expected_driver_url(remote, rec)
+    if str(driver.get("driver_type") or "").upper() != "EXTERNAL":
+        raise HTTPException(409, "Driver ID is not an external driver")
+    if require_match and (not expected or driver.get("driver_url") != expected):
+        raise HTTPException(409, "Registration endpoint does not match; review it in the matrix")
+    return core, rec, driver, expected
+
+
+def _guard_dependencies(driver_id, remotes, acknowledged):
+    # All destructive entry points must either pass a fresh scan or explicitly
+    # acknowledge the impact and possible unavailable configuration sections.
+    if acknowledged:
+        return
+    report = dependencies(remote_request, remotes, driver_id)
+    if not report["complete"] or report["reference_count"]:
+        raise HTTPException(409, "Dependency review required before removal or unregistration")
+
+
+@app.get("/api/registration-matrix", dependencies=[Depends(require_token)])
+def api_registration_matrix():
+    data = _snapshot_value("remotes", {}) or {}
+    return _integration_setup_response(matrix(load_state()["integrations"],
+        load_remotes().get("remotes", {}), data, _remote_identity,
+        lambda rec, advertise: build_driver_payload(entry_from_record(rec), rec, advertise,
+                                                     int(rec.get("port") or 0))["driver_url"] if advertise else None))
+
+
+class RegistrationRepairBody(BaseModel):
+    current_url: str | None = None
+    repair_url: bool = False
+
+
+@app.post("/api/remotes/{rid}/instances/{instance_id}/reconnect", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_reconnect_integration(rid: str, instance_id: str, body: RegistrationRepairBody):
+    _ensure_instance_idle(instance_id)
+    core, rec, driver, expected = _management_core(rid, instance_id, require_match=not body.repair_url)
+    actual = driver.get("driver_url")
+    if body.repair_url:
+        if not expected or actual != body.current_url:
+            raise HTTPException(409, "Registration changed; refresh the matrix and review again")
+        if not _tcp_port_accepting(int(rec["port"])):
+            raise HTTPException(409, "Integration listener is not available")
+    try:
+        session = core.get("/intg/setup/" + quote(rec["driver_id"]), missing=True)
+        if isinstance(session, dict) and session.get("state") in ("NEW", "SETUP", "WAIT_USER_ACTION"):
+            raise HTTPException(409, "Integration setup is in progress")
+        if body.repair_url and actual != expected:
+            response = remote_request(core.remote, "PATCH", "/intg/drivers/" + quote(rec["driver_id"]),
+                                      json_body={"driver_url": expected}, timeout=20)
+            response.raise_for_status()
+        elif body.repair_url:
+            response = remote_request(core.remote, "PATCH", "/intg/drivers/" + quote(rec["driver_id"]),
+                                      json_body={"driver_url": expected}, timeout=20)
+            response.raise_for_status()
+        else:
+            if driver.get("enabled") is False:
+                raise HTTPException(409, "Driver is disabled on this Remote")
+            for instance in core.instances(rec["driver_id"]):
+                if instance.get("enabled") is not False:
+                    response = remote_request(core.remote, "PUT", "/intg/instances/" +
+                                              quote(instance["integration_id"]) + "?cmd=CONNECT", timeout=15)
+                    response.raise_for_status()
+        latest = core.driver(rec["driver_id"])
+        if not latest or latest.get("driver_url") != expected:
+            raise HTTPException(502, "Remote did not confirm the expected registration URL")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"Remote reconnect or repair failed ({type(exc).__name__})")
+    finally:
+        _request_snapshots("remotes", "overview")
+    record_event("register", instance_id, f"registration {'repaired' if body.repair_url else 'reconnect requested'} on {rid}")
+    return {"driver_state": latest.get("driver_state"), "driver_url": expected, "version": latest.get("version")}
+
+
+@app.get("/api/instances/{instance_id}/dependencies", dependencies=[Depends(require_token)])
+def api_instance_dependencies(instance_id: str, remote_id: str | None = None):
+    rec = _installed_record(instance_id)
+    remotes = {remote_id: _get_remote_or_404(remote_id)} if remote_id else load_remotes().get("remotes", {})
+    return _integration_setup_response(dependencies(remote_request, remotes, rec.get("driver_id") or instance_id))
+
+
+@app.get("/api/remotes/{rid}/drivers/{driver_id}/dependencies", dependencies=[Depends(require_token)])
+def api_driver_dependencies(rid: str, driver_id: str):
+    return _integration_setup_response(dependencies(remote_request, {rid: _get_remote_or_404(rid)}, driver_id))
+
+
+@app.get("/api/remotes/{rid}/instances/{instance_id}/entities", dependencies=[Depends(require_token)])
+def api_integration_entities(rid: str, instance_id: str):
+    core, rec, _, _ = _management_core(rid, instance_id)
+    try:
+        return _integration_setup_response(core.entities(rec["driver_id"]))
+    except Exception as exc:
+        raise HTTPException(502, f"Entity discovery failed ({type(exc).__name__})")
+
+
+@app.get("/api/remotes/{rid}/instances/{instance_id}/entities/{entity_id}/commands", dependencies=[Depends(require_token)])
+def api_entity_commands(rid: str, instance_id: str, entity_id: str):
+    core, rec, _, _ = _management_core(rid, instance_id)
+    try:
+        entity = core.owned_entity(rec["driver_id"], entity_id)
+        commands = command_definitions(core, entity_id)
+        return _integration_setup_response({"entity": entity_view(entity), "commands": commands})
+    except PermissionError:
+        raise HTTPException(403, "Entity does not belong to this integration or command discovery is unauthorized")
+    except Exception as exc:
+        raise HTTPException(502, f"Entity command discovery failed ({type(exc).__name__})")
+
+
+class TestCommandBody(BaseModel):
+    command_id: str
+    params: dict[str, Any] = {}
+    confirmed: bool = False
+
+
+@app.put("/api/remotes/{rid}/instances/{instance_id}/entities/{entity_id}/command", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_test_entity_command(rid: str, instance_id: str, entity_id: str, body: TestCommandBody):
+    _ensure_instance_idle(instance_id)
+    if not body.confirmed:
+        raise HTTPException(400, "Explicit command confirmation is required")
+    if len(json.dumps(body.params)) > 16000:
+        raise HTTPException(400, "Command parameters too large")
+    core, rec, _, _ = _management_core(rid, instance_id)
+    try:
+        core.owned_entity(rec["driver_id"], entity_id)
+        available = {x["id"] for x in command_definitions(core, entity_id)}
+        if body.command_id not in available:
+            raise HTTPException(400, "Command is not supported by this entity")
+        response = remote_request(core.remote, "PUT", "/entities/" + quote(entity_id) + "/command",
+                                  json_body={"cmd_id": body.command_id, "params": body.params}, timeout=20)
+        response.raise_for_status()
+    except HTTPException:
+        raise
+    except PermissionError:
+        raise HTTPException(403, "Entity command is not authorized")
+    except Exception as exc:
+        raise HTTPException(502, f"Remote did not confirm command execution ({type(exc).__name__})")
+    record_event("state", instance_id, f"entity command test: {body.command_id} on {rid}")
+    return {"accepted": True}
+
+
+class WebUIBody(BaseModel):
+    url: str = ""
+    port: int | None = None
+    path: str = "/"
+    scheme: str = "http"
+    embed: bool = False
+
+
+@app.get("/api/instances/{instance_id}/web-ui", dependencies=[Depends(require_token)])
+def api_instance_web_ui(instance_id: str):
+    rec = _installed_record(instance_id)
+    return _integration_setup_response({"settings": rec.get("web_ui") or {}})
+
+
+@app.put("/api/instances/{instance_id}/web-ui", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_save_instance_web_ui(instance_id: str, body: WebUIBody):
+    _ensure_instance_idle(instance_id)
+    try:
+        settings = validate_web_ui(body.url, body.port, body.path, body.scheme, body.embed)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    with _state_lock:
+        state = load_state()
+        rec = state["integrations"].get(instance_id)
+        if not rec:
+            raise HTTPException(404, "Instance is not installed")
+        rec["web_ui"] = settings
+        save_state(state)
+    return {"settings": settings}
+
+
+@app.get("/api/instances/{instance_id}/web-ui/discover", dependencies=[Depends(require_token)])
+def api_discover_instance_web_ui(instance_id: str):
+    rec = _installed_record(instance_id)
+    _ensure_instance_idle(instance_id)
+    container = _container_for(instance_id)
+    if container is None:
+        raise HTTPException(404, "Container not found")
+    return _integration_setup_response(discover_web_ui(container, rec.get("port")))
+
+
+_release_notes = ReleaseNotes(_gh, owner_repo)
+
+
+@app.get("/api/instances/{instance_id}/release-notes", dependencies=[Depends(require_token)])
+def api_instance_release_notes(instance_id: str, tag: str = Query(..., min_length=1, max_length=200)):
+    rec = _installed_record(instance_id)
+    return _integration_setup_response(_release_notes.get(rec.get("repository") or "", tag, rec.get("version")))
+
+
+# Batch updates use the existing per-instance job reservations and P0
+# transactional deployment. They never bypass the normal rebuild pipeline.
+_batches = {}
+_batches_lock = threading.Lock()
+
+
+class BatchItemBody(BaseModel):
+    instance_id: str
+    version: str
+
+
+class BatchUpdateBody(BaseModel):
+    items: list[BatchItemBody]
+    stop_on_error: bool = True
+
+
+def _batch_update_worker(batch):
+    def execute(item):
+        rec = _installed_record(item["instance_id"])
+        if str(rec.get("version") or "latest") != item["installed_version"]:
+            raise RuntimeError("Installed version changed after batch review")
+        do_rebuild(rec, item["job"], version=item["version"], preserve_selection=True)
+    batch.run(execute)
+
+
+@app.post("/api/update-batches", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_create_update_batch(body: BatchUpdateBody):
+    if not body.items or len(body.items) > 100:
+        raise HTTPException(400, "Select between 1 and 100 updates")
+    ids = [row.instance_id for row in body.items]
+    if len(ids) != len(set(ids)):
+        raise HTTPException(400, "Duplicate integration in update selection")
+    if not docker_available():
+        raise HTTPException(503, "Docker is not available")
+    current = api_updates()
+    records = load_state()["integrations"]
+    selections = []
+    for row in body.items:
+        rec = records.get(row.instance_id)
+        update = current.get(row.instance_id) or {}
+        if not rec or not update.get("update_available") or update.get("latest_version") != row.version:
+            raise HTTPException(409, "Update availability changed; refresh and review again")
+        _ensure_instance_idle(row.instance_id)
+        selections.append({"instance_id": row.instance_id, "name": rec.get("label") or row.instance_id,
+                           "installed_version": rec.get("version") or "latest", "version": row.version, "port": rec["port"]})
+    parent = new_job("batch-update", "batch:" + uuid.uuid4().hex)
+    created = []
+    try:
+        for item in selections:
+            item["job"] = new_job("batch-member", item["instance_id"], int(item["port"]))
+            created.append(item["job"])
+    except Exception:
+        for job in created:
+            job.finish("error", "Batch reservation cancelled")
+        parent.finish("error", "Batch reservation failed")
+        raise
+    batch = Batch(parent, selections, body.stop_on_error)
+    with _batches_lock:
+        if len(_batches) >= 50:
+            for key, old in list(_batches.items()):
+                if old.parent.status != "running":
+                    _batches.pop(key)
+                    break
+        _batches[parent.id] = batch
+    threading.Thread(target=_batch_update_worker, args=(batch,), daemon=True).start()
+    return batch.view()
+
+
+@app.get("/api/update-batches", dependencies=[Depends(require_token)])
+def api_update_batches():
+    with _batches_lock:
+        return {"batches": [b.view() for b in reversed(list(_batches.values()))]}
+
+
+@app.get("/api/update-batches/{batch_id}", dependencies=[Depends(require_token)])
+def api_update_batch(batch_id: str):
+    with _batches_lock:
+        batch = _batches.get(batch_id)
+    if batch is None:
+        raise HTTPException(404, "Update batch not found")
+    return batch.view()
+
+
+@app.post("/api/update-batches/{batch_id}/stop", dependencies=[Depends(require_token)])
+def api_stop_update_batch(batch_id: str):
+    with _batches_lock:
+        batch = _batches.get(batch_id)
+    if batch is None:
+        raise HTTPException(404, "Update batch not found")
+    batch.stop()
+    return batch.view()
 
 
 # ---- comprehensive health overview ------------------------------------------
@@ -3951,8 +4247,8 @@ def api_registration_preflight(rid: str, instance_id: str) -> dict[str, Any]:
         if same_id_url and same_id_url != payload["driver_url"]:
             issues.append({
                 "code": "driver_url_stale",
-                "severity": "warning",
-                "message": "Driver ID is registered with a different URL; it will be replaced",
+                "severity": "error",
+                "message": "Driver ID is registered with a different URL; use Repair URL in the Registration matrix",
                 "driver": same_id,
             })
         else:
