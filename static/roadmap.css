@@ -1,0 +1,22 @@
+/* Grouped navigation and dense list presentation use the installer palette. */
+.roadmap-nav-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.roadmap-nav-tools kbd{font:11px var(--mono);color:var(--muted);margin-left:8px}
+.roadmap-nav-groups{display:flex!important;flex-wrap:wrap;gap:12px!important;align-items:stretch}
+.roadmap-nav-group{min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:var(--r-md);flex:1}
+.roadmap-nav-label{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);display:block;margin-bottom:6px}
+.roadmap-nav-buttons{display:flex;flex-wrap:wrap;gap:5px}
+.roadmap-nav-buttons .tab{font-size:12px;min-height:32px;padding:5px 8px;white-space:nowrap}
+.roadmap-installed-tools{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.roadmap-tags{display:flex;gap:5px;flex-wrap:wrap;margin:5px 0}
+.roadmap-icon{font-size:1.05em}
+.roadmap-column-hidden{display:none!important}
+.roadmap-compact.installed-list .integration-row-main{padding:8px 12px!important;min-height:0!important}
+.roadmap-compact.installed-list .integration-row-content{gap:4px!important}
+.roadmap-compact.installed-list .integration-row-meta{font-size:11px;margin:3px 0!important}
+.roadmap-search-list{max-height:55vh;overflow:auto;display:flex;flex-direction:column;gap:5px}
+.roadmap-search-result{display:block;text-align:left;width:100%;padding:10px;background:var(--card);border:1px solid var(--line);color:var(--ink);border-radius:var(--r-md);cursor:pointer}
+.roadmap-search-result[aria-selected=true],.roadmap-search-result:hover{border-color:var(--yellow);background:var(--soft)}
+.roadmap-preflight{padding:10px;border:1px solid var(--line);border-radius:var(--r-md)}
+.roadmap-preflight p{margin:5px 0}
+.roadmap-dialog textarea{font-family:var(--mono)}
+@media(max-width:720px){.roadmap-nav-group{flex:1 1 43%}.roadmap-nav-tools kbd{display:none}}
