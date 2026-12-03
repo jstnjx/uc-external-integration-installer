@@ -199,6 +199,27 @@ Configure:
 - Docker reconciliation and pruning
 - Runtime diagnostics
 
+### Configure an integration on a Remote
+
+In **Installed**, open an integration's details and choose **Configure integration**.
+Select a Remote where the external driver is already registered. The installer
+loads the driver's setup schema from the Remote Core API and guides you through
+initial setup or reconfiguration, including dynamic input and confirmation
+pages. The Remote's saved PIN or API key is used only by the installer backend.
+Closing the dialog stops polling and lease renewal; use **Abort setup** if you
+want to cancel the Remote session explicitly. An existing active session can
+be resumed when the dialog is reopened.
+
+**Container settings** remains a separate action for changing environment
+variables and the listening port. Configuration through the native setup flow
+does not rebuild the container.
+
+The native setup UI supports text, password, multiline text, number, checkbox,
+dropdown and information fields, plus raster confirmation images. Driver
+Markdown is displayed as plain text; unsupported fields or images may require
+the Remote web configurator. Keep-alive is used when the Remote advertises a
+session lease.
+
 ## Notifications
 
 Webhook notifications can be enabled per event category.
