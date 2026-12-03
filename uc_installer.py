@@ -2149,8 +2149,12 @@ def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], jo
         source = rec.get("source", "ghcr")
         entrypoint = rec.get("entrypoint") or None
         version = rec.get("version", "latest")
+        desired = _desired_restore_state(rec["id"]) if existing is None else None
         _run_container(entry, rec["instance_id"], rec.get("instance", 1), image, source,
-                       port, extra_env, entrypoint, job, version, rec.get("stack"))
+                       port, extra_env, entrypoint, job, version, rec.get("stack"),
+                       advanced_runtime=rec.get("advanced_runtime") or {}, restore_state=desired)
+        if desired is not None:
+            HISTORY.suspend(rec["id"], desired not in ("running", "restarting"))
         job.finish("success")
     except Exception as exc:  # noqa: BLE001
         job.finish("error", f"ERROR: {exc}")
@@ -2966,8 +2970,11 @@ def _lifecycle(instance_id: str, action: str) -> dict[str, str]:
     _ensure_instance_idle(instance_id)
     _installed_record(instance_id)
     c = _owned_container(instance_id)
+    if action == "stop":
+        HISTORY.suspend(instance_id, True)
     getattr(c, action)()
-    HISTORY.suspend(instance_id, action == "stop")
+    if action != "stop":
+        HISTORY.suspend(instance_id, False)
     _request_snapshots("runtime", "stats", "overview")
     record_event("lifecycle", instance_id, f"{action} requested")
     return {"status": "ok", "action": action}
@@ -4474,8 +4481,16 @@ def _recovery_reason(rec):
     probe = websocket_probe(rec["port"], _runtime_ws_path(entry_from_record(rec)), timeout=4)
     if probe["status"] == "error":
         return "protocol", []
-    bad = [row["remote_id"] for row in _connectivity_service().inspect(rec)
-           if row["registration"]["status"] == "ok" and row["connection"]["status"] == "error"]
+    bad = []
+    for row in _connectivity_service().inspect(rec):
+        if row["registration"]["status"] != "ok" or row["connection"]["status"] != "error":
+            continue
+        try:
+            core, _, driver, _ = _management_core(row["remote_id"], rec["id"])
+            if driver.get("enabled") is not False and any(i.get("enabled") is not False for i in core.instances(rec["driver_id"])):
+                bad.append(row["remote_id"])
+        except Exception:
+            continue
     return ("remote" if bad else None), bad
 
 
@@ -4500,12 +4515,13 @@ def _recovery_worker(rec, job, action, bad_remotes):
     try:
         if not _recovery_setup_idle(rec):
             raise RuntimeError("Native setup is in progress")
+        probe = None
         if action == "restart":
             c = _owned_container(iid)
             job.stage(30, "Restarting unhealthy container")
             c.restart(timeout=15)
             _verify_container_started(c, job, int(rec["port"]))
-            _verify_application(int(rec["port"]), entry_from_record(rec), job)
+            probe = _verify_application(int(rec["port"]), entry_from_record(rec), job)
         else:
             job.stage(30, "Reconnecting matching Remote registrations")
             for rid in bad_remotes:
@@ -4517,12 +4533,24 @@ def _recovery_worker(rec, job, action, bad_remotes):
                         response = remote_request(core.remote, "PUT", "/intg/instances/" +
                             quote(instance["integration_id"]) + "?cmd=CONNECT", timeout=15)
                         response.raise_for_status()
-        reason, remaining = _recovery_reason(rec)
+        if bad_remotes:
+            deadline = time.monotonic() + 30
+            while True:
+                live = {r["remote_id"]: r for r in _connectivity_service().inspect(rec)}
+                if all(live.get(rid, {}).get("registration", {}).get("status") == "ok"
+                       and live[rid]["connection"]["status"] in ("ok", "idle") for rid in bad_remotes):
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Remote reconnection could not be verified")
+                time.sleep(2)
+        reason, _ = _recovery_reason(rec)
         if reason:
             raise RuntimeError("Recovery action completed but failure is still present")
-        HISTORY.outcome(iid, "Recovery checks passed")
-        record_event("state", iid, "Automatic recovery checks passed")
-        job.finish("success")
+        message = ("Restart completed; authenticated driver request remains unverified"
+                   if probe and probe.get("status") == "auth_required" else "Recovery checks passed")
+        HISTORY.outcome(iid, message)
+        record_event("state", iid, message)
+        job.finish("success", message)
     except Exception as exc:
         HISTORY.outcome(iid, f"Recovery incomplete ({type(exc).__name__})")
         record_event("error", iid, f"Automatic recovery incomplete ({type(exc).__name__})")
@@ -4871,10 +4899,13 @@ def api_retry_recreate(instance_id: str):
 @app.post("/api/backups/recover", dependencies=[Depends(require_token)])
 @serialize_allocation
 def api_recover_backup():
+    global _settings_cache, _alerts_cache
     if not _startup_ready.is_set() or any(j.status == "running" for j in list(JOBS.values())):
         raise HTTPException(409, "Another operation is running")
     try:
         recover_import(DATA_DIR)
+        _settings_cache = None
+        _alerts_cache = None
         resume_frozen(BACKUP_FREEZE_FILE, _container_for)
         _cleanup_backup_work()
     except Exception as exc:
@@ -5674,6 +5705,7 @@ def _alert_monitor() -> None:
     tick = 0
     while True:
         try:
+            _ensure_system_idle()
             state = load_state()["integrations"]
             # health transitions every 60s
             for iid, rec in state.items():
@@ -6040,9 +6072,12 @@ def index():
 
 # Adopt any orphaned managed containers into state on startup.
 def _startup_reconcile():
+    global _settings_cache, _alerts_cache
     try:
         with _allocation_lock:
             recover_import(DATA_DIR)
+            _settings_cache = None
+            _alerts_cache = None
             resume_frozen(BACKUP_FREEZE_FILE, _container_for)
             _cleanup_backup_work()
             for journal in journals(DEPLOYMENT_DIR):

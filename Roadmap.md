@@ -42,8 +42,8 @@ All items below are proposals, not claims of completed implementation. Existing 
 
 ## 4. Monitoring and diagnostics
 
-- [ ] **Historical resource monitoring** — Store CPU, RAM, network I/O, uptime, restart count and health history per integration. Present historical metrics in charts, such as a 24-hour memory usage comparison across integrations.
-- [ ] **Automatic recovery policies** — Configure recovery actions for unhealthy containers, failed Integration API handshakes or repeated Remote connection failures. Include retry limits, exponential backoff and crash-loop protection.
+- [x] **Historical resource monitoring** — Store CPU, RAM, network I/O, uptime, restart count and health history per integration. Present historical metrics in charts, such as a 24-hour memory usage comparison across integrations.
+- [x] **Automatic recovery policies** — Configure recovery actions for unhealthy containers, failed Integration API handshakes or repeated Remote connection failures. Include retry limits, exponential backoff and crash-loop protection.
 - [x] **Integration connection diagnostics** — Diagnose individual communication layers instead of relying exclusively on Docker container status:
   1. Docker container state
   2. TCP listener reachability
@@ -54,23 +54,23 @@ All items below are proposals, not claims of completed implementation. Existing 
 
 ## 5. Container management
 
-- [ ] **Configuration file editor** — Browse and edit files in an integration's persistent configuration directory with validation and backups.
-- [ ] **Resource limits** — Configure CPU limits, memory limits and restart policies.
-- [ ] **Network settings** — Support host networking, bridge networking and configurable port mappings where compatible.
-- [ ] **Volume management** — Add persistent directories and read-only mounts.
-- [ ] **Device passthrough** — Configure USB devices, serial adapters and hardware acceleration devices.
-- [ ] **Container inspection** — Display Docker metadata, image layers, mounts, environment variables and runtime arguments.
-- [ ] **Storage management** — Show image, source repository, configuration and backup disk usage per integration.
-- [ ] **Private repositories** — Support authenticated GitHub repositories with securely stored, scoped credentials.
+- [x] **Configuration file editor** — Browse and edit files in an integration's persistent configuration directory with validation and backups.
+- [x] **Resource limits** — Configure CPU limits, memory limits and restart policies.
+- [x] **Network settings** — Support host networking, bridge networking and configurable port mappings where compatible.
+- [x] **Volume management** — Add persistent directories and read-only mounts.
+- [x] **Device passthrough** — Configure USB devices, serial adapters and hardware acceleration devices.
+- [x] **Container inspection** — Display Docker metadata, image layers, mounts, environment variables and runtime arguments.
+- [x] **Storage management** — Show image, source repository, configuration and backup disk usage per integration.
+- [x] **Private repositories** — Support authenticated GitHub repositories with securely stored, scoped credentials.
 
 ## 6. Backup and portability
 
-- [ ] **Scheduled backups** — Automatic backups with retention policies.
-- [ ] **Selective restoration** — Restore individual integrations or settings without replacing the entire installer.
-- [ ] **Configuration snapshots** — Automatically create snapshots before updates and configuration changes.
-- [ ] **Backup destinations** — Support local directories, SFTP, WebDAV and S3-compatible storage.
-- [ ] **Deployment manifest** — Export integration definitions, versions, ports, update policies and registrations into a portable configuration file.
-- [ ] **Disaster recovery** — Recreate an entire installer deployment on another host from an encrypted backup.
+- [x] **Scheduled backups** — Automatic backups with retention policies.
+- [x] **Selective restoration** — Restore individual integrations or settings without replacing the entire installer.
+- [x] **Configuration snapshots** — Automatically create snapshots before updates and configuration changes.
+- [x] **Backup destinations** — Support local directories, SFTP, WebDAV and S3-compatible storage.
+- [x] **Deployment manifest** — Export integration definitions, versions, ports, update policies and registrations into a portable configuration file.
+- [x] **Disaster recovery** — Recreate an entire installer deployment on another host from an encrypted backup.
 
 ## 7. Interface improvements
 
@@ -116,9 +116,9 @@ All items below are proposals, not claims of completed implementation. Existing 
 | P1 | Entity explorer and dependency analysis | Implemented |
 | P1 | Integration Web UI access | Implemented |
 | P1 | Release notes and Update all | Implemented |
-| P2 | Historical monitoring and automatic recovery | Planned |
-| P2 | Scheduled backups and disaster recovery | Planned |
-| P2 | Advanced container configuration | Planned |
+| P2 | Historical monitoring and automatic recovery | Implemented |
+| P2 | Scheduled backups and disaster recovery | Implemented |
+| P2 | Advanced container configuration | Implemented |
 | P3 | Deployment templates | Planned |
 
 ### P0 verification
@@ -132,9 +132,9 @@ All items below are proposals, not claims of completed implementation. Existing 
 - Physical Remote validation remains a deployment acceptance check. Mocked
   Core API tests do not imply that every driver or firmware has been tested
   on hardware.
-- Automatic rollback is implemented. Retained version history and manual
-  historical rollback, scheduled snapshots and advanced browser E2E tests
-  remain separate planned features.
+- Automatic rollback is implemented. Retained image/version history and manual
+  historical image rollback remain separate planned features; P2 retains data
+  snapshots and adds scheduled encrypted backups.
 
 ### P1 verification
 
@@ -151,6 +151,28 @@ All items below are proposals, not claims of completed implementation. Existing 
 - Automated service/API regressions and a Chromium smoke workflow cover the P1
   functionality against mocked Core API responses. Physical Remote and
   driver-specific Web UI validation remain deployment acceptance checks.
+
+### P2 verification
+
+- Historical metrics and recovery policies use private SQLite storage with
+  bounded history, persisted suspension and crash-loop protection. Broader
+  SQLite migration of deployment and operation history remains planned.
+- Runtime changes are journaled and preserve the exact installed image. Bridge
+  networking, resource limits, managed mounts and explicit device passthrough
+  are validated; actual driver/hardware compatibility is host-specific.
+- Configuration file edits and retained pre-deployment snapshots support
+  selective restoration without silently changing image/version.
+- Portable encrypted archives include exact images and deployment data;
+  fresh-host restore preserves destination access settings and leaves physical
+  Remote registrations for explicit review/repair.
+- Local retention and optional SFTP, WebDAV and S3-compatible copies are
+  supported. Remote destination lifecycle/retention is configured separately.
+- Regression tests cover persistence, validation, encryption, safe import,
+  scoped credentials and authenticated APIs. Chromium tests exercise the
+  management workflows; Docker acceptance coverage includes bridge-mode
+  replacement and portable backup/restore. Real off-host destination
+  credentials, physical Remotes and device passthrough remain deployment
+  acceptance checks.
 
 Other proposed items remain in scope even when not individually assigned a priority.
 

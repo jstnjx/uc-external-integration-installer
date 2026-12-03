@@ -312,6 +312,124 @@ back safely and skips remaining members. Batch state is retained during the
 installer process lifetime; persistent queue recovery after a process crash is
 a separate roadmap item.
 
+### Historical monitoring and automatic recovery
+
+Open **Metrics** to compare installed instances over 1 hour, 6 hours, 24 hours,
+7 days or 30 days. The backend stores one sample per minute in a private SQLite
+database, retains 30 days of history, and aggregates long ranges for charting.
+CPU utilization, memory usage, cumulative received/sent network bytes, uptime,
+Docker restart count and health/container state are recorded. Network counters
+are unavailable for some host-network containers; gaps are not replaced with
+zero. Shared image and source storage sizes are not additive.
+
+Under **Installed → Integration details → Management → Recovery policy**, opt
+into automatic recovery for an individual integration. Configure actions for
+container failures, Integration API failures and matching Remote driver
+connection errors, along with consecutive failure threshold, retry window,
+maximum attempts, and initial/maximum exponential backoff. Recovery checks
+run independently of browser sessions. The retry budget, manual-stop
+suspension and crash-loop latch survive installer restarts. A manually stopped
+integration is not automatically started; explicit Start/Restart resumes the
+policy. Docker's own configured restart policy is independent. A latched
+policy requires an explicit budget reset. Unknown/offline Remotes, idle
+connections and authentication-required responses are not treated as verified
+failures. Recovery does not delete Remote registrations.
+
+### Advanced container management
+
+**Advanced runtime** configures CPU cores, memory (MiB), Docker restart policy,
+host/bridge networking, additional TCP/UDP published ports, managed persistent
+volumes (including read-only mounts), and explicit character/block device
+passthrough from `/dev`. Host networking remains the default. Bridge mode
+publishes the driver's main TCP port; drivers that require multicast discovery
+or host networking may need to stay in host mode. Port claims, mount targets,
+device paths and resource limits are validated. Settings survive updates and
+rebuilds, and advanced changes reuse the exact installed image through the
+transactional deployment coordinator. Stopped containers remain stopped.
+
+**Configuration files** browses regular files in the instance configuration
+directory. UTF-8 files up to 1 MiB can be edited with JSON/YAML/TOML syntax
+validation and optimistic-concurrency checks. Directory/file symlinks are
+not followed. Each edit saves a private previous version (up to 50 per
+instance) and applies through a rollback-capable deployment. Syntax validation
+does not guarantee driver-specific configuration semantics.
+
+**Config snapshots** retains five previous persistent configuration/runtime
+archives per instance, automatically captured from the stopped-container
+snapshot before replacement. Select configuration and/or runtime sections
+to restore without changing the installed image/version. Snapshots can contain
+secrets, so they are stored privately and unencrypted downloads require care.
+Full historical image/version rollback remains a separate roadmap feature.
+
+**Inspect container** exposes image ID, layer digests, mounts, runtime options,
+published ports, resource limits and restart policy. Environment values and
+runtime commands are hidden until explicitly revealed. **Storage usage** shows
+per-instance image/source/configuration/runtime/snapshot sizes and overall
+backup/monitoring disk usage.
+
+**Private repositories** is available from Backups. Add a fine-grained GitHub
+token with read-only Contents access for a specific GitHub repository. The
+token is stored in a mode-0600 file, not embedded in repository URLs, Docker
+build arguments or returned by the API. Git's credential helper only supplies
+it to the exact HTTPS repository; the same scoped credential is used for its
+GitHub REST metadata requests. This does not automatically grant access to
+other private submodules or package registries.
+
+### Scheduled encrypted backups and disaster recovery
+
+Open **Backups → Schedule** to enable periodic backups (1–720 hours) with a
+local retention count of 1–100 archives, or **Create backup** to run one
+manually. A backup includes exact Docker image exports, integration records,
+source trees, configuration and persistent runtime data, Remote definitions
+and credentials, installer settings, repository credentials, backup destination
+settings and recovery policy definitions. Monitoring and operation history,
+prior backup archives and the scheduled-backup passphrase are not included.
+
+Images are exported before graceful container shutdown. Running containers
+are then briefly stopped to capture consistent persistent files and returned
+to their original running or paused state afterward. Stopped containers stay
+stopped. A persistent recovery record lets the installer resume interrupted
+backup shutdowns after a restart. Pending backup/import recovery blocks
+conflicting operations. Backups need substantial temporary free disk space
+for image exports and compressed data.
+
+The `.ucbackup` file format uses AES-256-GCM authenticated encryption and a
+scrypt-derived key with a random salt and nonce. A minimum 12-character
+passphrase is required. The entire encrypted archive is authenticated before
+any extraction or deployment mutation. For unattended scheduled backups the
+passphrase must be stored in a private local file; keep a copy separately
+and protect the installer host. Unencrypted working data is confined to
+private directories and removed after successful completion or startup recovery.
+
+**Destination** optionally copies the completed encrypted archive to an
+existing local directory, password-authenticated SFTP (pinned SSH host key),
+HTTPS WebDAV, or S3-compatible object storage. TLS certificate verification
+is enabled; credentials are not returned by the UI. Local retention does not
+delete off-host copies; configure their lifecycle on the destination. If an
+off-host copy fails, the local encrypted backup is retained and the operation
+reports the copy failure. Live credentials and network access to a destination
+must be tested in the deployment environment.
+
+**Restore to this host** is intentionally limited to an empty installer with
+no managed containers or existing persistent files. On a replacement host,
+install the installer with Docker, open Backups, select the encrypted archive
+and enter its passphrase. The backend authenticates and validates the archive,
+loads exact image IDs, imports data through a recoverable filesystem journal,
+and recreates containers according to their saved state. A failed container
+recreation leaves the imported configuration intact and can be retried from
+Backups. New-host device paths, ports, architecture and network discovery may
+need adjustment. The destination's access token and service unit are preserved;
+Remote advertise IP overrides are cleared so they can be recalculated. Remote
+registrations on physical devices are not overwritten automatically: review
+and repair them from the Registration matrix. Scheduled backups require
+explicit re-enabling with a passphrase.
+
+**Export manifest** produces a redacted JSON inventory of integrations, exact
+image/version information, runtime settings, update policy and known Remote
+registrations. Secret environment values are deliberately omitted. The legacy
+unencrypted backup and settings export/import workflows remain available for
+selective portability; use encrypted disaster backups for full recovery.
+
 ### Transactional integration deployments
 
 Installation, rebuilds, version changes, automatic updates and container
@@ -478,7 +596,7 @@ for file in static/*.js; do node --check "$file"; done
 ```
 
 GitHub Actions runs Python 3.11 and 3.13 tests, undefined-name checks, OpenAPI
-generation, frontend syntax checks, a Chromium browser smoke test for the P1 workflows, and an isolated Docker-backed replacement
+generation, frontend syntax checks, Chromium browser smoke tests for the P1 and P2 workflows, and an isolated Docker-backed replacement
 and rollback smoke test. The loopback WebSocket tests exchange real UC protocol
 messages; Remote API behavior is tested with mocks.
 
@@ -502,7 +620,13 @@ uc-external-integration-installer/
 │   ├── deployment.py
 │   ├── entities.py
 │   ├── management.py
-│   └── batch.py
+│   ├── batch.py
+│   ├── monitoring.py
+│   ├── advanced.py
+│   ├── disaster.py
+│   ├── backup_destinations.py
+│   ├── snapshots.py
+│   └── repository_auth.py
 ├── tests/                    # service, API, protocol and Docker regression tests
 ├── static/
 │   ├── index.html
@@ -571,6 +695,31 @@ http://<host-ip>:8900/docs
 | `GET` | `/api/registry` | Read the integration registry |
 | `GET` | `/api/updates` | Check installed integration updates |
 | `GET` | `/api/integrations/{id}/versions` | List available integration versions |
+
+### Monitoring, advanced runtime and disaster recovery (P2)
+
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| GET | `/api/metrics/history?hours=24&ids=...` | Historical resource and health samples |
+| GET / PUT | `/api/instances/{id}/recovery-policy` | Persistent automatic recovery policy and retry state |
+| GET / PUT | `/api/instances/{id}/advanced-runtime` | Validated transactional Docker runtime settings |
+| GET | `/api/instances/{id}/config-files` | List editable configuration files |
+| GET / PUT | `/api/instances/{id}/config-file` | Read or transactionally edit a text file with an etag |
+| GET | `/api/instances/{id}/config-file-history` | Retained previous file versions |
+| GET | `/api/instances/{id}/snapshots` | Retained pre-deployment snapshots |
+| POST | `/api/instances/{id}/snapshots/{filename}/restore` | Selectively restore configuration/runtime data |
+| GET | `/api/instances/{id}/container-inspection` | Docker image, runtime and redacted environment metadata |
+| GET | `/api/storage` | Per-instance and host storage usage |
+| GET / PUT | `/api/repository-credentials` | Manage scoped private GitHub credentials |
+| GET | `/api/backups` | Encrypted backup inventory, schedule and restore status |
+| PUT | `/api/backups/schedule` | Configure backup schedule and local retention |
+| PUT | `/api/backups/destination` | Configure optional off-host copies |
+| POST | `/api/backups/create` | Queue an encrypted portable backup |
+| POST | `/api/backups/{filename}/download-ticket` | Request single-use encrypted archive download |
+| POST | `/api/backups/restore` | Authenticate and import a portable archive on an empty host |
+| POST | `/api/backups/recreate/{id}` | Retry a missing recovered container |
+| POST | `/api/backups/recover` | Resume an interrupted backup/import recovery |
+| GET | `/api/deployment-manifest` | Export redacted deployment inventory |
 
 ### Integration management (P1)
 
