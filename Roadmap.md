@@ -2,14 +2,14 @@
 
 The installer is evolving into a comprehensive management platform for Unfolded Circle external integrations. This roadmap focuses on reducing reliance on the official Web Configurator, improving deployment reliability, and extending management and diagnostic capabilities.
 
-All items below are proposals, not claims of completed implementation. Existing functionality should be retained and extended where applicable. Priorities are indicative rather than release commitments.
+Checked items have implementations on this branch. Verification and limitations are documented below. Project naming remains a proposal.
 
 ## 1. Installation and deployment
 
 - [x] **Unified installation wizard** — Combine installation, version selection, container configuration, Remote registration and native integration setup into a single guided process. Allow users to skip individual steps.
-- [ ] **Installation compatibility checks** — Validate CPU architecture, Docker image availability, build requirements, local package dependencies, available disk space and port conflicts before installation.
-- [ ] **Duplicate integration instances** — Clone an existing integration with selectable options for copying configuration, environment variables, version selection and update policies. Allocate a unique driver ID and port.
-- [ ] **Custom build profiles** — Save per-integration Dockerfile overrides, build arguments, source paths, runtime commands, volume mappings and platform selections. Make profiles reusable across installations and updates.
+- [x] **Installation compatibility checks** — Validate CPU architecture, Docker image availability, build requirements, local package dependencies, available disk space and port conflicts before installation.
+- [x] **Duplicate integration instances** — Clone an existing integration with selectable options for copying configuration, environment variables, version selection and update policies. Allocate a unique driver ID and port.
+- [x] **Custom build profiles** — Save per-integration Dockerfile overrides, build arguments, source paths, runtime commands, volume mappings and platform selections. Make profiles reusable across installations and updates.
 
 ## 2. Remote and integration management
 
@@ -17,7 +17,7 @@ All items below are proposals, not claims of completed implementation. Existing 
 - [x] **Entity explorer** — Browse all entities provided by an integration on a selected Remote, including entity IDs, states, attributes, supported features and commands. Include command testing with appropriate confirmation for consequential actions.
 - [x] **Integration dependency analysis** — Before unregistering or removing an integration, check whether its entities are used in activities, macros, Home pages, profiles or button mappings, where exposed by the Core API.
 - [x] **Integration Web UI access** — Detect or manually configure additional HTTP ports exposed by integrations. Add an Open Web UI action for integrations with their own management interface, with optional isolated embedding where supported.
-- [ ] **Registration repair** — Detect incorrect driver URLs, version mismatches, orphaned registrations and disconnected drivers. Provide individual repair actions without unnecessarily deleting configured instances.
+- [x] **Registration repair** — Detect incorrect driver URLs, version mismatches, orphaned registrations and disconnected drivers. Provide individual repair actions without unnecessarily deleting configured instances.
 
 ### Registration matrix concept
 
@@ -33,12 +33,12 @@ All items below are proposals, not claims of completed implementation. Existing 
 
 ## 3. Updates and rollback
 
-- [ ] **Update history and rollback** — Maintain previous deployment versions, image digests, source commits and configuration snapshots. Display the active deployment, retained previous images and archived deployments, with rollback actions where available.
+- [x] **Update history and rollback** — Maintain previous deployment versions, image digests, source commits and configuration snapshots. Display the active deployment, retained previous images and archived deployments, with rollback actions where available.
 - [x] **Transactional updates** — Extend existing container replacement rollback to include persistent configuration snapshots, application-level startup verification and Remote connectivity validation.
 - [x] **Release notes** — Display GitHub release notes directly in the Updates tab, including breaking changes, links to commits and published release dates.
 - [x] **Update all** — Select multiple updates, review target versions and run them sequentially or with configurable concurrency. Allow stopping the batch when an update fails.
-- [ ] **Custom update channels** — In addition to stable and pre-release channels, allow tracking Git branches, commit SHAs and custom Docker image tags.
-- [ ] **Update exclusions** — Skip a particular release, postpone updates until a specified date or temporarily suspend automatic updates.
+- [x] **Custom update channels** — In addition to stable and pre-release channels, allow tracking Git branches, commit SHAs and custom Docker image tags.
+- [x] **Update exclusions** — Skip a particular release, postpone updates until a specified date or temporarily suspend automatic updates.
 
 ## 4. Monitoring and diagnostics
 
@@ -50,7 +50,7 @@ All items below are proposals, not claims of completed implementation. Existing 
   3. Integration WebSocket handshake
   4. Remote registration
   5. Remote driver connection
-- [ ] **Support bundle generator** — Generate a downloadable ZIP containing relevant logs, runtime information, container metadata, version details and registration diagnostics, with credentials and sensitive configuration automatically redacted.
+- [x] **Support bundle generator** — Generate a downloadable ZIP containing relevant logs, runtime information, container metadata, version details and registration diagnostics, with credentials and sensitive configuration automatically redacted.
 
 ## 5. Container management
 
@@ -74,14 +74,14 @@ All items below are proposals, not claims of completed implementation. Existing 
 
 ## 7. Interface improvements
 
-- [ ] **Structured navigation** — Group the growing feature set into dedicated sections without overcrowding the Installed page.
-- [ ] **Global search** — Find integrations and relevant management views from a common search interface.
-- [ ] **Integration tags and groups** — Organize installed integrations into user-defined categories.
-- [ ] **Customizable columns** — Allow users to select the information shown in list views.
-- [ ] **Compact display density** — Provide a more compact layout for managing many integrations.
-- [ ] **Keyboard command palette** — Provide keyboard-driven access to navigation and management actions.
-- [ ] **Custom instance names and icons** — Personalize integration instance presentation.
-- [ ] **Saved filtering presets** — Save and reuse common filter combinations.
+- [x] **Structured navigation** — Group the growing feature set into dedicated sections without overcrowding the Installed page.
+- [x] **Global search** — Find integrations and relevant management views from a common search interface.
+- [x] **Integration tags and groups** — Organize installed integrations into user-defined categories.
+- [x] **Customizable columns** — Allow users to select the information shown in list views.
+- [x] **Compact display density** — Provide a more compact layout for managing many integrations.
+- [x] **Keyboard command palette** — Provide keyboard-driven access to navigation and management actions.
+- [x] **Custom instance names and icons** — Personalize integration instance presentation.
+- [x] **Saved filtering presets** — Save and reuse common filter combinations.
 
 ### Proposed navigation
 
@@ -96,13 +96,13 @@ All items below are proposals, not claims of completed implementation. Existing 
 ## 8. Backend and architecture improvements
 
 - [x] **Modularize `uc_installer.py`** — Separate registry, Docker, Remote API, setup, updates and backup services.
-- [ ] **SQLite persistence** — Introduce transactional state storage for deployment history, metrics and operation history.
-- [ ] **Server-Sent Events (SSE)** — Push dashboard changes, job progress and connection states instead of relying on frequent polling.
-- [ ] **Persistent job queue** — Recover queued operations after installer restarts.
-- [ ] **Per-instance operation locks** — Prevent conflicting rebuild, update, setup and lifecycle operations.
+- [x] **SQLite persistence** — Introduce transactional state storage for deployment history, metrics and operation history.
+- [x] **Server-Sent Events (SSE)** — Push dashboard changes, job progress and connection states instead of relying on frequent polling.
+- [x] **Persistent job queue** — Recover queued operations after installer restarts.
+- [x] **Per-instance operation locks** — Prevent conflicting rebuild, update, setup and lifecycle operations.
 - [x] **Automated CI testing** — Catch missing functions, broken API endpoints and frontend regressions before deployment.
-- [ ] **Browser integration tests** — Test installation, registration, configuration and updates end to end using mocked Remotes.
-- [ ] **Security hardening** — Improve secret storage, session authentication, CSRF protection and audit logging.
+- [x] **Browser integration tests** — Test installation, registration, configuration and updates end to end using mocked Remotes.
+- [x] **Security hardening** — Improve secret storage, session authentication, CSRF protection and audit logging.
 
 ## Recommended implementation priorities
 
@@ -131,9 +131,7 @@ All items below are proposals, not claims of completed implementation. Existing 
 - Physical Remote validation remains a deployment acceptance check. Mocked
   Core API tests do not imply that every driver or firmware has been tested
   on hardware.
-- Automatic rollback is implemented. Retained image/version history and manual
-  historical image rollback remain separate planned features; P2 retains data
-  snapshots and adds scheduled encrypted backups.
+- Automatic and manual historical rollback are implemented; retained data snapshots and exact image IDs are paired.
 
 ### P1 verification
 
@@ -141,12 +139,11 @@ All items below are proposals, not claims of completed implementation. Existing 
   share the guided deployment, optional Remote registration and native setup workflow.
 - Registration matrix, entity explorer, dependency review, Web UI settings and
   release/batch management use authenticated backend APIs.
-- The matrix includes non-destructive reconnect and URL repair; broader orphaned
-  registration management remains a separate planned feature.
+- The matrix includes non-destructive reconnect and URL repair; unmatched external registrations can be reviewed and explicitly removed.
 - Dependency analysis is bounded by the configuration exposed by the Core API.
   Unavailable sections are explicitly reported.
 - Batch execution is sequential with stop-on-error and safe cancellation of queued
-  members. Persistent job queues remain planned.
+  members. Unstarted queued updates are recovered after restart; active interrupted transactions are not blindly repeated.
 - Automated service/API regressions and a Chromium smoke workflow cover the P1
   functionality against mocked Core API responses. Physical Remote and
   driver-specific Web UI validation remain deployment acceptance checks.
@@ -154,8 +151,7 @@ All items below are proposals, not claims of completed implementation. Existing 
 ### P2 verification
 
 - Historical metrics and recovery policies use private SQLite storage with
-  bounded history, persisted suspension and crash-loop protection. Broader
-  SQLite migration of deployment and operation history remains planned.
+  bounded history, persisted suspension and crash-loop protection. Deployment and operation history use private SQLite storage as well.
 - Runtime changes are journaled and preserve the exact installed image. Bridge
   networking, resource limits, managed mounts and explicit device passthrough
   are validated; actual driver/hardware compatibility is host-specific.
@@ -173,7 +169,20 @@ All items below are proposals, not claims of completed implementation. Existing 
   credentials, physical Remotes and device passthrough remain deployment
   acceptance checks.
 
-Other proposed items remain in scope even when not individually assigned a priority.
+### Remaining scope verification and boundaries
+
+- Installation review checks the host, ports, Docker/image availability, disk, build requirements and explicit local package paths in a bounded source checkout when available. External packages, generated files, submodules, native hardware and full build compatibility still require actual build/deployment validation.
+- Duplication supports rebuildable repositories; copying configuration requires the source to be stopped. No Remote registration is copied.
+- Build profiles apply to future installs and rebuilds. Driver-specific runtime compatibility is not guaranteed by a successful static check.
+- Historical rollback pairs the five retained snapshots per instance with exact locally retained images. Older history remains metadata; missing images or snapshots cannot be rolled back.
+- Custom Git/image channels resolve immutable commit or registry digest targets. Update exclusions apply to reviewed update actions; suspension affects automatic updates.
+- Unmatched registrations are not automatically assumed to belong to this installer; removal requires ownership/dependency review and an unchanged registration identity.
+- SQLite stores operation and deployment history alongside historical monitoring. Install, rebuild and reconfigure recipes and unstarted batch members recover after restart. Active work is marked interrupted and deployment journals are recovered before new work starts. Other maintenance operations are not automatically replayed.
+- SSE streams cached dashboard and operation updates with a polling fallback. Native setup leases prevent conflicting operations during installer-managed setup sessions.
+- Credential metadata is encrypted with a host-local key; short-lived, revocable browser bearer sessions replace stored master tokens. Existing master-token API clients remain supported. Runtime environment, configuration snapshots and journal data remain permission-restricted; root access to the host can expose secrets. Support bundles omit raw config/environment values and redact known secrets, but optional logs should still be reviewed.
+- Browser and service regression coverage exercise the new workflows. Actual Remote firmware, repository builds, registries, external backup services and device-specific runtime requirements need host acceptance checks.
+
+Deployment templates remain explicitly excluded. Project renaming is not approved.
 
 ## Project naming
 

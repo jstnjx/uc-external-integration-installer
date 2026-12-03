@@ -806,3 +806,21 @@ http://<host-ip>:8900/docs
 
 This project is licensed under the MIT License. See [LICENSE](LICENSE).
 
+
+
+## Extended integration management
+
+The Installed instance details expose duplication, reusable build profiles, deployment history and rollback, update controls, custom names/icons, tags/groups and diagnostic support bundles. The installation wizard includes compatibility preflight; checks that cannot establish build compatibility are identified as warnings or unknown, not guaranteed compatibility.
+
+- Duplicate creates independent instance identity and port. Copying persistent configuration is available for stopped source instances; review copied device identity/credentials. Rebuildable source is required.
+- Build profiles support relative source/Dockerfile paths, build arguments (not credentials), runtime command arrays, managed mounts and platform override.
+- Update channels can track release policy, a GitHub branch, exact commit SHA or Docker image tag. Custom targets resolve to commit SHA/image registry digest. Skip versions, postpone until a timestamp or suspend automatic updates separately.
+- Deployment history retains exact images with the five latest snapshots; rollback replaces historical config/runtime data and keeps the current port. Older archived rows are informational. Back up important state before rollback.
+- Registration repair distinguishes mismatches and unmatched external registrations; an unmatched registration may belong to another host. Removal is explicit, dependency-aware and guarded by the registration identity.
+- Use Ctrl/Cmd+K for global search/commands. Installed list filters, column visibility and density are stored per browser; instance labels/icons/tags/groups are backend settings.
+
+Operations and deployment history persist in SQLite. Queued install/rebuild/reconfigure recipes and unstarted update-batch members recover across restart. In-flight operations are not blindly replayed; journal recovery handles interrupted replacement. SSE carries cached dashboard and job changes, with polling fallback.
+
+### Credential storage and sessions
+
+Credential metadata (settings, Remote credentials, alerts, scoped repository credentials and backup destinations/schedules) migrates from plaintext JSON to authenticated encryption using a host-local private `credentials.key`. Keep the key with protected metadata if copying the data directory directly; use encrypted portable backup/export for migration to another host. Losing the key prevents decryption. This is not protection against root access or a compromised installer host. Integration runtime configurations, environment values and rollback snapshots may contain secrets and remain permission-restricted. The browser exchanges the configured master token for an expiring, revocable session bearer kept in session storage; master-token API clients still work. Cross-origin API mutations are rejected and mutation routes/status are audited without request bodies or authentication headers. Review optional logs in support bundles before sharing.
