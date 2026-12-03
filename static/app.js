@@ -650,7 +650,7 @@ function openVersion(id) {
   _cfgFields(true, false, false);
   $('cfgSubmit').textContent = 'Install version';
   showWorkspacePanel('cfgBack');
-  loadVersionOptions(cfgIntegration, it.version || 'latest');
+  loadVersionOptions(cfgIntegration, it.version_selection === 'latest' ? 'latest' : (it.version || 'latest'));
 }
 function openConfig(id) {
   const it = INSTALLED.find(x => x.id === id); if (!it) return;
