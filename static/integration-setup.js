@@ -8,6 +8,7 @@
   document.body.appendChild(dialog);
   const el = id => document.getElementById('integrationSetup'+id);
   const remote = el('Remote'), form = el('Form'), next = el('Next'), abort = el('Abort'), close = el('Close');
+  let finishCallback=null;
   let instance, session, metadata, timer, generation=0, busy=false, action=null, signature='', leaseAt=0, pollErrors=0, pollInFlight=false;
   const text = value => typeof value==='string'?value:String(value?.en ?? Object.values(value||{})[0] ?? '');
   const active = s => !!s && ['NEW','SETUP','WAIT_USER_ACTION'].includes(s.state);
@@ -161,9 +162,9 @@
   });
   close.addEventListener('click',()=>{if(!busy)dialog.close();});
   dialog.addEventListener('cancel',e=>{e.preventDefault();if(!busy)dialog.close();});
-  dialog.addEventListener('close',()=>{generation++;clearTimeout(timer);form.replaceChildren();session=null;metadata=null;instance=null;busy=false;action=null;});
+  dialog.addEventListener('close',()=>{const outcome=session?.state||'closed',done=finishCallback;finishCallback=null;generation++;clearTimeout(timer);form.replaceChildren();session=null;metadata=null;instance=null;busy=false;action=null;if(done)done(outcome);});
   document.addEventListener('visibilitychange',()=>{if(!document.hidden&&dialog.open&&active(session)&&!busy){clearTimeout(timer);leaseAt=0;poll();}});
-  window.openIntegrationSetup=(id,remoteId)=>{
+  window.openIntegrationSetup=(id,remoteId,onFinished)=>{
     if(dialog.open)return;
     instance=INSTALLED.find(i=>i.id===id);if(!instance)return;
     const remotes=REMOTES.remotes||[];if(!remotes.length){toast('Add and register a Remote first','bad');return;}
@@ -172,6 +173,7 @@
     const registered=(REGS[id]||[]).find(r=>remotes.some(x=>x.id===r.remote_id));
     remote.value=remoteId||registered?.remote_id||REMOTES.active||remotes[0].id;
     if(!remote.value)remote.value=remotes[0].id;
-    dialog.showModal();loadMetadata();
+    finishCallback=typeof onFinished==='function'?onFinished:null;
+    dialog.showModal();loadMetadata();return true;
   };
 })();

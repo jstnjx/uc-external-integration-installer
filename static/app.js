@@ -524,14 +524,15 @@ async function toggleAutoUpdate(id) {
     loadInstalled();
   } catch (e) { toast(e.message, 'bad'); }
 }
-async function addInstance(integrationId) {
-  const it = REGISTRY.integrations.find(x => x.id === integrationId);
-  const decision = await uiConfirm({ title: 'Add integration instance', message: 'Start another instance of ' + (it ? it.name : integrationId) + '?', detail: 'The instance receives its own port, configuration, and driver ID.', confirmText: 'Add instance', icon: '+' });
-  if (!decision.confirmed) return;
-  try {
-    const { job_id, instance_id } = await api('/api/integrations/' + integrationId + '/add-instance', { method: 'POST', body: '{}' });
-    followJob(job_id, 'Adding instance ' + instance_id);
-  } catch (e) { toast(e.message, 'bad'); }
+function addInstance(integrationId) {
+  const it = REGISTRY.integrations.find(x=>x.id===integrationId) || INSTALLED.find(x=>(x.integration_id||x.id)===integrationId);
+  if(!it)return;
+  cfgMode='add';cfgTarget=integrationId;cfgIntegration=integrationId;
+  $('cfgTitle').textContent='Add instance — '+(it.name||integrationId);
+  $('cfgSub').textContent='Independent port, configuration and driver ID';
+  $('cfgPort').value='';$('envList').innerHTML='';
+  _cfgFields(true,true,true);$('cfgSubmit').textContent='Review installation';
+  showWorkspacePanel('cfgBack');loadVersionOptions(integrationId,'latest');
 }
 async function removeIntegration(id) {
   const it = INSTALLED.find(x => x.id === id);
@@ -639,7 +640,7 @@ function openInstall(id) {
   $('cfgSub').textContent = id;
   $('cfgPort').value = ''; $('envList').innerHTML = '';
   _cfgFields(true, true, true);
-  $('cfgSubmit').textContent = 'Install';
+  $('cfgSubmit').textContent = 'Review installation';
   showWorkspacePanel('cfgBack');
   loadVersionOptions(id, 'latest');
 }
@@ -706,6 +707,12 @@ async function submitRepositoryInstall() {
     if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) { toast('Enter a valid port', 'bad'); return; }
     body.port = parsed;
   }
+  if(typeof openInstallWizard==='function'){
+    openInstallWizard({label:body.name||repository,version:body.ref,port:body.port,
+      envCount:Object.keys(body.env).length,path:'/api/custom-integrations/install',
+      sourcePanel:'repoBack',body});
+    return;
+  }
   const button = $('repoSubmit');
   button.disabled = true; button.textContent = 'Starting…';
   try {
@@ -720,12 +727,16 @@ async function submitRepositoryInstall() {
 }
 
 async function submitConfig() {
-  if ((cfgMode === 'install' || cfgMode === 'version') && $('cfgVersion').disabled) return;
+  if (['install','add','version'].includes(cfgMode) && $('cfgVersion').disabled) return;
   let path, body = {};
-  if (cfgMode === 'install') {
+  if (cfgMode === 'install' || cfgMode === 'add') {
     body = { env: envRows(), version: $('cfgVersion').value || 'latest' };
-    const p = $('cfgPort').value.trim(); if (p) body.port = parseInt(p, 10);
-    path = '/api/integrations/' + cfgTarget + '/install';
+    const p = $('cfgPort').value.trim(); if(p){if(!/^\d+$/.test(p)||Number(p)<1||Number(p)>65535){toast('Enter a valid port','bad');return;}body.port=Number(p);}
+    path = '/api/integrations/' + encodeURIComponent(cfgTarget) + (cfgMode==='add'?'/add-instance':'/install');
+    if(typeof openInstallWizard==='function'){
+      const it=REGISTRY.integrations.find(x=>x.id===cfgTarget)||INSTALLED.find(x=>(x.integration_id||x.id)===cfgTarget);
+      openInstallWizard({label:it?.name||cfgTarget,version:body.version,port:body.port,envCount:Object.keys(body.env).length,path,sourcePanel:'cfgBack',body});return;
+    }
   } else if (cfgMode === 'version') {
     body = { version: $('cfgVersion').value || 'latest' };
     path = '/api/instances/' + cfgTarget + '/rebuild';
@@ -1369,6 +1380,10 @@ async function installArchive(file) {
   if (!file) return;
   const fd = new FormData(); fd.append('file', file);
   const h = {}; if (token()) h['Authorization'] = 'Bearer ' + token();
+  if(typeof openInstallWizard==='function'){
+    $('archiveFile').value='';
+    openInstallWizard({label:file.name,version:'Archive version',path:'/api/install-archive',formData:fd});return;
+  }
   try {
     const r = await fetch('/api/install-archive', { method: 'POST', headers: h, body: fd });
     const j = await r.json(); if (!r.ok) throw new Error(j.detail || 'failed');
@@ -1423,15 +1438,21 @@ function switchTab(t) {
   $('browse').style.display = t === 'browse' ? 'block' : 'none';
   $('installed').style.display = t === 'installed' ? 'block' : 'none';
   $('updates').style.display = t === 'updates' ? 'block' : 'none';
+  $('matrix').style.display = t === 'matrix' ? 'block' : 'none';
+  $('entities').style.display = t === 'entities' ? 'block' : 'none';
   $('tabUpdatesBtn').classList.toggle('active', t === 'updates');
-  for (const [id, active] of [['tabInstalledBtn',t==='installed'],['tabBrowseBtn',t==='browse'],['tabUpdatesBtn',t==='updates']]) {
+  for (const [id, active] of [['tabInstalledBtn',t==='installed'],['tabBrowseBtn',t==='browse'],['tabUpdatesBtn',t==='updates'],['tabMatrixBtn',t==='matrix'],['tabEntitiesBtn',t==='entities']]) {
     if (active) $(id).setAttribute('aria-current','page'); else $(id).removeAttribute('aria-current');
   }
   $('tabBrowseBtn').classList.toggle('active', t === 'browse');
   $('tabInstalledBtn').classList.toggle('active', t === 'installed');
-  if ($('workspaceHint')) $('workspaceHint').textContent = t === 'installed' ? 'Operate containers, versions, registration, and runtime health.' : t === 'updates' ? 'Review available integration releases and update policies.' : 'Find integrations from the configured registry.';
+  $('tabMatrixBtn').classList.toggle('active', t === 'matrix');
+  $('tabEntitiesBtn').classList.toggle('active', t === 'entities');
+  if ($('workspaceHint')) $('workspaceHint').textContent = t === 'installed' ? 'Operate containers, versions, registration, and runtime health.' : t === 'updates' ? 'Review available integration releases and update policies.' : t === 'matrix' ? 'Manage integrations across all configured Remotes.' : t === 'entities' ? 'Inspect entities, commands and dependencies.' : 'Find integrations from the configured registry.';
   if (t === 'installed') refreshInstalledData(false);
   if (t === 'browse') renderBrowse();
+  if (t === 'matrix' && typeof loadRegistrationMatrix === 'function') loadRegistrationMatrix();
+  if (t === 'entities' && typeof renderEntityExplorer === 'function') renderEntityExplorer();
   if (t === 'updates') { if (typeof renderUpdates === 'function') renderUpdates(); refreshInstalledData(true); }
 }
 function hideAllWorkspacePanels() {
@@ -1807,7 +1828,7 @@ function setHash(route,replace=false){ const h='#/'+route; if(location.hash!==h)
 const _switchTab=switchTab; switchTab=function(t){ _switchTab(t); setHash(t); };
 const _showWorkspacePanel=showWorkspacePanel; showWorkspacePanel=function(id){ _showWorkspacePanel(id); setHash(routeForPanel(id)); };
 const _hideWorkspacePanel=hideWorkspacePanel; hideWorkspacePanel=function(id){ _hideWorkspacePanel(id); setHash(TAB||'browse'); };
-function applyRoute(){ const r=(location.hash||'#/installed').replace(/^#\/?/,''); if(r==='browse'||r==='installed'||r==='updates'){_switchTab(r);return;} if(r==='remotes'){openRemotes();return;} if(r==='activity'){openActivity();return;} if(r==='health'){openHealth();return;} if(r==='diagnostics'){openDiagnostics();return;} if(r==='settings'){openMaint();return;} if(r==='repository-install'){openRepositoryInstall();return;} if(r==='installer-logs'){openInstallerLogs();return;} if(r.startsWith('logs/')){openLogs(decodeURIComponent(r.slice(5)));return;} }
+function applyRoute(){ const r=(location.hash||'#/installed').replace(/^#\/?/,''); if(['browse','installed','updates','matrix','entities'].includes(r)){_switchTab(r);return;} if(r==='remotes'){openRemotes();return;} if(r==='activity'){openActivity();return;} if(r==='health'){openHealth();return;} if(r==='diagnostics'){openDiagnostics();return;} if(r==='settings'){openMaint();return;} if(r==='repository-install'){openRepositoryInstall();return;} if(r==='installer-logs'){openInstallerLogs();return;} if(r.startsWith('logs/')){openLogs(decodeURIComponent(r.slice(5)));return;} }
 window.addEventListener('popstate',applyRoute);
 
 const OPERATION_TTL = { success: 12000, failed: 30000 };

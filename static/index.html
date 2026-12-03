@@ -67,6 +67,8 @@
         <span class="count" id="browseCount"></span></button>
 <button class="tab" id="tabUpdatesBtn" onclick="switchTab('updates')">Updates
         <span class="count" id="updatesCount"></span></button>
+<button class="tab" id="tabMatrixBtn" onclick="switchTab('matrix')">Registrations</button>
+<button class="tab" id="tabEntitiesBtn" onclick="switchTab('entities')">Entities</button>
 </div>
 <div class="workspace-hint" id="workspaceHint">Operate containers, versions, registration, and runtime health.</div>
 </div>
@@ -112,7 +114,20 @@
 <div class="section-actions"><button class="btn btn-line" id="refreshUpdatesBtn" onclick="refreshIntegrationUpdates()"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> Check for updates</button></div>
 </div>
 <p class="hint updates-check-status" id="updatesCheckStatus" role="status" aria-live="polite"></p>
+<div class="p1-batch-toolbar" id="batchToolbar"></div>
+<div id="batchProgress"></div>
 <div class="rows" id="updatesRows"></div>
+</section>
+<section id="matrix" style="display:none">
+<div class="section-head"><div><h3>Registration matrix</h3><p>Manage registration, setup and connectivity on each Remote.</p></div><div class="section-actions"><button class="btn btn-line" onclick="openRemotes()">Manage Remotes</button><button class="btn btn-line" id="matrixRefreshBtn" onclick="loadRegistrationMatrix(true)">Refresh</button></div></div>
+<div class="control-bar"><div class="search"><input id="matrixSearch" placeholder="Search integrations…" oninput="renderRegistrationMatrix()"/></div><select id="matrixFilter" class="filter" onchange="renderRegistrationMatrix()"><option value="">All statuses</option><option value="attention">Needs attention</option><option value="connected">Connected</option><option value="unregistered">Unregistered</option></select></div>
+<p class="hint" id="matrixStatus" role="status"></p><div id="matrixRows" class="p1-matrix"></div>
+</section>
+<section id="entities" style="display:none">
+<div class="section-head"><div><h3>Entity explorer</h3><p>Inspect configured and available entities and test supported commands.</p></div><button class="btn btn-line" onclick="loadExplorerEntities()">Refresh entities</button></div>
+<div class="control-bar p1-entity-selectors"><select class="filter" id="entityRemote" aria-label="Remote"></select><select class="filter" id="entityIntegration" aria-label="Integration"></select><div class="search"><input id="entitySearch" placeholder="Search entities…" oninput="renderExplorerRows()"/></div><select id="entityFilter" class="filter" aria-label="Configuration status" onchange="renderExplorerRows()"><option value="">All entities</option><option value="configured">Configured</option><option value="available">Available</option></select></div>
+<div class="section-actions"><button class="btn btn-line btn-sm" onclick="showExplorerDependencies()">Dependency analysis</button></div>
+<p class="hint" id="entityStatus" role="status"></p><div class="p1-entity-layout"><div id="entityRows" class="rows"></div><div id="entityDetail" class="p1-entity-detail"></div></div>
 </section>
 </div><div class="workspace-panel" data-workspace-panel="true" id="cfgBack">
 <div class="workspace-view">
@@ -475,11 +490,11 @@
 <button class="back-to-top" id="backToTop" type="button" aria-label="Back to top" title="Back to top" onclick="scrollToTop()"><span class="material-symbols-outlined" aria-hidden="true">arrow_upward</span></button>
 <div id="toasts"></div>
 <script src="/static/api.js?v=5.9.3-registry-preview"></script>
-<script src="/static/app.js?v=5.9.7-registry-preview-registration-fix-version-selection-p0"></script>
+<script src="/static/app.js?v=5.9.7-registry-preview-registration-fix-version-selection-p1"></script>
 <script src="/static/navigation.js?v=5.9.4-registry-preview-registration-fix"></script>
 <script src="/static/dialogs.js?v=5.9.3-registry-preview"></script>
 <script src="/static/logs.js?v=5.9.3-registry-preview"></script>
-<script src="/static/installed.js?v=5.9.6-registry-preview-version-selection-setup-p0"></script>
+<script src="/static/installed.js?v=5.9.6-registry-preview-version-selection-setup-p1"></script>
 <script src="/static/remotes.js?v=5.9.3-registry-preview"></script>
 <script src="/static/settings.js?v=5.9.3-registry-preview"></script>
 <script src="/static/operations.js?v=5.9.3-registry-preview"></script>
@@ -487,10 +502,13 @@
 <script src="/static/health.js?v=5.9.3-registry-preview"></script>
 <link rel="stylesheet" href="/static/registry-preview.css?v=2">
 <script src="/static/registry-preview.js?v=2"></script>
-<script src="/static/updates.js?v=2-version-selection"></script>
+<script src="/static/updates.js?v=3-p1"></script>
 <link rel="stylesheet" href="/static/integration-setup.css?v=1">
-<script src="/static/integration-setup.js?v=1"></script>
+<script src="/static/integration-setup.js?v=2-p1"></script>
 <link rel="stylesheet" href="/static/connectivity.css?v=1">
 <script src="/static/connectivity.js?v=1"></script>
+<link rel="stylesheet" href="/static/management.css?v=1">
+<script src="/static/management.js?v=1"></script>
+<script src="/static/install-wizard.js?v=1"></script>
 </body>
 </html>
