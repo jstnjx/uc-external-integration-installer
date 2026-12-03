@@ -774,6 +774,8 @@ def entry_from_record(rec: dict[str, Any]) -> dict[str, Any]:
     entry.setdefault("name", rec.get("name") or entry["id"])
     entry.setdefault("repository", rec.get("repository") or "")
     entry.setdefault("driver_id", rec.get("base_driver_id") or rec.get("driver_id") or entry["id"])
+    if rec.get("build_profile"):
+        entry["build_profile"] = rec["build_profile"]
     return entry
 
 
@@ -990,9 +992,11 @@ def repo_versions(repo: str) -> list[dict[str, Any]]:
 
 
 def compute_update(rec: dict[str, Any], versions=None) -> dict[str, Any]:
+    if (rec.get("update_controls") or {}).get("channel", "release") != "release":
+        return apply_exclusions(rec, _channel_update(rec))
     if versions is None:
         versions = repo_versions(rec.get("repository") or "")
-    return _compute_update(rec, versions)
+    return apply_exclusions(rec, _compute_update(rec, versions))
 
 
 # ---------------------------------------------------------------------------
@@ -1392,7 +1396,15 @@ def clone_or_update(repo: str, app_dir: Path, log, ref: str | None = None) -> No
     def git(args, **kwargs):
         return subprocess.run(args, env=env, **kwargs)
     pinned = bool(ref and ref != "latest")
-    if pinned:
+    if pinned and re.fullmatch(r"[a-fA-F0-9]{40}", str(ref)):
+        shutil.rmtree(app_dir, ignore_errors=True)
+        app_dir.parent.mkdir(parents=True, exist_ok=True)
+        git(["git","clone","--no-checkout","--depth","1",repo,str(app_dir)],check=True)
+        git(["git","-C",str(app_dir),"fetch","--depth","1","origin",str(ref)],check=True)
+        git(["git","-C",str(app_dir),"checkout","--detach","FETCH_HEAD"],check=True)
+        if git(["git","-C",str(app_dir),"rev-parse","HEAD"],check=True,capture_output=True,text=True).stdout.strip().lower() != str(ref).lower():
+            raise RuntimeError("Fetched commit does not match requested SHA")
+    elif pinned:
         shutil.rmtree(app_dir, ignore_errors=True)
         log(f"Cloning {repo} at {ref} ...")
         app_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1681,6 +1693,8 @@ def _find_repo_dockerfile(app_dir: Path, entry: dict[str, Any] | None = None) ->
         relative = Path(candidate)
         if relative.is_absolute() or ".." in relative.parts:
             raise RuntimeError(f"Invalid Dockerfile path: {candidate}")
+        if not (app_dir / relative).resolve().is_relative_to(app_dir.resolve()):
+            raise RuntimeError("Dockerfile escapes the build context")
         if not (app_dir / relative).is_file():
             raise RuntimeError(f"Configured Dockerfile does not exist: {candidate}")
         return relative.as_posix()
@@ -1690,10 +1704,16 @@ def _find_repo_dockerfile(app_dir: Path, entry: dict[str, Any] | None = None) ->
     return None
 
 
-def _docker_build(client, app_dir: Path, dockerfile: str, tag: str, job: Job) -> None:
+def _docker_build(client, app_dir: Path, dockerfile: str, tag: str, job: Job, profile=None) -> None:
+    options = {}
+    profile = profile or {}
+    if profile.get("build_args"):
+        options["buildargs"] = profile["build_args"]
+    if profile.get("platform"):
+        options["platform"] = profile["platform"]
     for chunk in client.api.build(
         path=str(app_dir), dockerfile=dockerfile, tag=tag, rm=True, pull=True, decode=True,
-        network_mode="host",
+        network_mode="host", **options,
     ):
         if "stream" in chunk:
             text = chunk["stream"].strip()
@@ -1862,6 +1882,8 @@ def _build_image(entry: dict[str, Any], job: Job, version: str = "latest",
     repo = entry["repository"]
     app_dir = APPS_DIR / integration_id
     clone_or_update(repo, app_dir, job.log, ref=version)
+    job.source_commit = subprocess.check_output(["git","-C",str(app_dir),"rev-parse","HEAD"],text=True).strip()
+    build_options = entry.get("build_profile") or {}
 
     safe = re.sub(r"[^a-z0-9_.-]", "-", (version or "latest").lower())
     image_name = re.sub(r"[^a-z0-9_.-]", "-", (image_scope or integration_id).lower())
@@ -1879,7 +1901,7 @@ def _build_image(entry: dict[str, Any], job: Job, version: str = "latest",
         repo_dockerfile = _find_repo_dockerfile(source_dir, entry)
         if repo_dockerfile:
             job.log(f"Using the project's own {repo_dockerfile}. Building {tag} ...")
-            _docker_build(client, source_dir, repo_dockerfile, tag, job)
+            _docker_build(client, source_dir, repo_dockerfile, tag, job, build_options)
             job.log(f"Built {tag}")
             return tag, None, "dockerfile"
 
@@ -1888,16 +1910,16 @@ def _build_image(entry: dict[str, Any], job: Job, version: str = "latest",
         if dockerfile is not None:
             job.log(f"Detected a {stack} project. Building {tag} ...")
             try:
-                _docker_build(client, source_dir, dockerfile, tag, job)
+                _docker_build(client, source_dir, dockerfile, tag, job, build_options)
                 job.log(f"Built {tag}")
                 return tag, entrypoint, stack
             except Exception as exc:  # noqa: BLE001
                 job.log(f"{stack} build failed: {exc}")
-                if not _nixpacks_available():
+                if not _nixpacks_available() or build_options.get("platform") or build_options.get("build_args"):
                     raise
                 job.log("Retrying with Nixpacks ...")
 
-        if _nixpacks_available():
+        if _nixpacks_available() and not build_options.get("platform") and not build_options.get("build_args"):
             job.log("Building automatically with Nixpacks ...")
             _build_with_nixpacks(source_dir, tag, job)
             job.log(f"Built {tag} with Nixpacks")
@@ -2020,6 +2042,7 @@ def _run_container(
     label = instance_label(name, ordinal)
     volumes = {str(cfg): {"bind": "/config", "mode": "rw"}}
     run_kwargs: dict[str, Any] = docker_options(runtime, port)
+    platform = platform or (entry.get("build_profile") or {}).get("platform")
     if platform:
         run_kwargs["platform"] = platform
     command = external_runtime_profile(entry).get("command")
@@ -2031,7 +2054,8 @@ def _run_container(
         "integration_id": integration_id,
         "instance": ordinal,
         "name": name,
-        "label": label,
+        "label": (prev.get("presentation") or {}).get("label") or label,
+        "presentation": prev.get("presentation") or {},
         "driver_id": driver_id,
         "base_driver_id": base_driver,
         "repository": entry.get("repository", ""),
@@ -2049,6 +2073,10 @@ def _run_container(
         "official": bool(entry.get("official") or external_runtime_profile(entry).get("patch_driver_metadata")),
         "auto_update": prev.get("auto_update", False),
         "update_policy": prev.get("update_policy"),
+        "update_controls": prev.get("update_controls"),
+        "build_profile": entry.get("build_profile") or {},
+        "source_commit": job.source_commit or (prev.get("source_commit") if source == prev.get("source") and version == prev.get("version") else None),
+        "channel_digest": job.channel_digest or (prev.get("channel_digest") if image == prev.get("image_id") else None),
         "web_ui": prev.get("web_ui"),
         "advanced_runtime": runtime,
         "installed_at": prev.get("installed_at") or datetime.now(timezone.utc).isoformat(),
@@ -2158,7 +2186,7 @@ def _run_container(
            prior_ready=bool(existing and existing.status == "running" and prev.get("port")
                             and _tcp_port_accepting(int(prev["port"]))),
            verify_restored=_verify_restored_container,
-           snapshot_callback=lambda journal: retain_snapshot(SNAPSHOT_DIR, instance_id, journal, previous))
+           snapshot_callback=lambda journal: _archive_deployment(instance_id, journal, previous, existing))
     record_event("install", instance_id, f"{label} started on port {port} ({source})")
     _request_snapshots("remotes", "overview")
     job.log("Done.")
@@ -2166,11 +2194,17 @@ def _run_container(
 
 def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
                extra_env: dict[str, str], job: Job, version: str = "latest",
-               reuse: bool = False, selection: str | None = None):
+               reuse: bool = False, selection: str | None = None, prepare_change=None,
+               advanced_runtime=None, force_source=False):
     try:
         if _install_lock.locked():
             job.log("Another install is in progress — queued, waiting ...")
         with _install_lock:
+            job.redact = tuple(extra_env.values())
+            entry, advanced_runtime = _apply_saved_build_profile(entry, instance_id, advanced_runtime)
+            if force_source:
+                entry["external_runtime"] = {**(entry.get("external_runtime") or {}), "force_source_build": True}
+            _assert_install_resources()
             job.stage(10, "Resolving version")
             version = version or "latest"
             selection = selection or ("latest" if version == "latest" else "pinned")
@@ -2186,7 +2220,7 @@ def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
 
             # Metadata-patched official images are instance-specific because each
             # external driver id must remain unique on the Remote.
-            if reuse and not patch_metadata:
+            if reuse and not patch_metadata and not entry.get("build_profile"):
                 sib = next((r for iid, r in load_state()["integrations"].items()
                             if iid != instance_id
                             and r.get("integration_id") == entry["id"]
@@ -2197,7 +2231,8 @@ def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
                             f"({sib.get('source')})")
                     _run_container(entry, instance_id, ordinal, sib["image"], sib.get("source", "image"),
                                    port, extra_env, sib.get("entrypoint") or None, job, version,
-                                   sib.get("stack"), selection=selection)
+                                   sib.get("stack"), selection=selection, prepare_change=prepare_change,
+                                   advanced_runtime=advanced_runtime)
                     job.finish("success")
                     return
 
@@ -2222,7 +2257,8 @@ def do_install(entry: dict[str, Any], instance_id: str, ordinal: int, port: int,
             driver_id = instance_driver_id(base_driver, ordinal)
             label = instance_label(entry.get("name", entry["id"]), ordinal)
             _run_container(entry, instance_id, ordinal, image, source, port,
-                           extra_env, entrypoint, job, version, stack, selection=selection)
+                           extra_env, entrypoint, job, version, stack, selection=selection,
+                           prepare_change=prepare_change, advanced_runtime=advanced_runtime)
         job.finish("success")
     except Exception as exc:  # noqa: BLE001
         record_event("error", instance_id, f"install failed: {exc}")
@@ -2256,6 +2292,9 @@ def do_rebuild(rec: dict[str, Any], job: Job, version: str | None = None,
     """Force a fresh pull/build of an existing instance."""
     integration_id = rec.get("integration_id", rec["id"])
     entry = resolve_integration_entry(integration_id) or entry_from_record(rec)
+    controls = rec.get("update_controls") or {}
+    if controls.get("channel", "release") != "release" and (version is None or preserve_selection):
+        return _rebuild_channel(rec, job, entry, controls, version)
     if not entry.get("repository"):
         job.finish("error", "ERROR: no source repository is stored for this integration")
         return
@@ -5125,6 +5164,283 @@ def _p2_monitor():
         time.sleep(60)
 
 
+# ---- remaining roadmap: build profiles, update channels and deployment history ----
+
+def _profiles_path():
+    return DATA_DIR / "build-profiles.json"
+
+
+def _build_profiles():
+    p = _profiles_path()
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def _apply_saved_build_profile(entry, iid, runtime=None):
+    entry = dict(entry)
+    saved = _build_profiles().get(entry["id"], entry.get("build_profile") or {})
+    if not saved:
+        return entry, runtime
+    profile = build_profile(saved)
+    entry["build_profile"] = profile
+    ext = dict(entry.get("external_runtime") or {})
+    for key in ("dockerfile", "source_subdir", "command"):
+        if key in profile:
+            ext[key] = profile[key]
+    if profile.get("force_source"):
+        ext["force_source_build"] = True
+    entry["external_runtime"] = ext
+    if profile.get("mounts"):
+        rec = load_state()["integrations"].get(iid, {})
+        settings = dict(runtime if runtime is not None else rec.get("advanced_runtime") or {})
+        mounts = {m["name"]:m for m in settings.get("mounts",[])}
+        mounts.update({m["name"]:m for m in profile["mounts"]})
+        settings["mounts"] = list(mounts.values())
+        runtime = settings
+    return entry, runtime
+
+
+def _assert_install_resources():
+    if not docker_available():
+        raise RuntimeError("Docker is not available")
+    if shutil.disk_usage(DATA_DIR).free < 128 * 1024 * 1024:
+        raise RuntimeError("Less than 128 MiB of free installer storage")
+
+
+class BuildProfileBody(BaseModel):
+    settings: dict[str, Any]
+
+
+@app.get("/api/integrations/{integration_id}/build-profile", dependencies=[Depends(require_token)])
+def api_build_profile(integration_id: str):
+    return _integration_setup_response({"settings":_build_profiles().get(integration_id,{})})
+
+
+@app.put("/api/integrations/{integration_id}/build-profile", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_save_build_profile(integration_id: str, body: BuildProfileBody):
+    _ensure_maintenance_idle()
+    instance_name(integration_id)
+    entry = resolve_integration_entry(integration_id)
+    if entry is None:
+        raise HTTPException(404, "Unknown integration")
+    try:
+        profile = build_profile(body.settings)
+        _validated_runtime(entry, 8000, {"mounts":profile.get("mounts",[])})
+    except (ValueError,TypeError) as exc:
+        raise HTTPException(400,str(exc))
+    rows = _build_profiles()
+    rows[integration_id] = profile
+    atomic_json(_profiles_path(),rows)
+    record_event("state",integration_id,"Build profile updated")
+    return {"settings":profile}
+
+
+def _channel_update(rec):
+    controls = rec.get("update_controls") or {}
+    mode = controls.get("channel")
+    target = None
+    try:
+        if mode in ("branch","commit"):
+            owner, name = owner_repo(rec.get("repository") or "")
+            if not owner or not name:
+                raise ValueError("GitHub repository required")
+            data = _gh(f"https://api.github.com/repos/{owner}/{name}/commits/{quote(controls['ref'])}")
+            target = data["sha"]
+            if not re.fullmatch(r"[a-fA-F0-9]{40}",target):
+                raise ValueError("Invalid source commit")
+            published = data.get("commit",{}).get("committer",{}).get("date")
+            installed = rec.get("source_commit")
+        elif mode == "image":
+            target = get_docker().images.get_registry_data(controls["image"]).id
+            if not re.fullmatch(r"sha256:[a-f0-9]{64}",target):
+                raise ValueError("Invalid registry digest")
+            published = None
+            installed = rec.get("channel_digest")
+        else:
+            raise ValueError("Unknown channel")
+        return {"installed_version":rec.get("version") or "latest","latest_version":target,
+                "update_available":target != installed,"published_at":published,"channel":mode}
+    except Exception as exc:
+        return {"installed_version":rec.get("version") or "latest","latest_version":None,
+                "update_available":False,"channel":mode,"error":f"Channel lookup failed ({type(exc).__name__})"}
+
+
+def _rebuild_channel(rec, job, entry, controls, expected=None):
+    try:
+        update = _channel_update(rec)
+        target = update.get("latest_version")
+        if not target or (expected and target != expected):
+            raise RuntimeError("Channel target unavailable or changed; refresh updates")
+        if controls["channel"] in ("branch","commit"):
+            do_install(entry,rec["id"],rec.get("instance",1),rec["port"],rec.get("env") or {},job,target,
+                       selection="pinned",force_source=True)
+        else:
+            _assert_install_resources()
+            entry, runtime = _apply_saved_build_profile(entry,rec["id"])
+            if external_runtime_profile(entry).get("patch_driver_metadata"):
+                raise RuntimeError("Custom image channel cannot bypass required driver metadata patching")
+            repository = controls["image"].rsplit(":",1)[0]
+            image = repository+"@"+target
+            job.stage(25,"Pulling exact channel image")
+            if not _pull_image(image,job):
+                raise RuntimeError("Channel image unavailable")
+            job.channel_digest = target
+            _run_container(entry,rec["id"],rec.get("instance",1),image,"image",rec["port"],
+                           rec.get("env") or {},None,job,controls["image"],selection="pinned",advanced_runtime=runtime)
+            job.finish("success")
+    except Exception as exc:
+        job.finish("error",f"Channel update failed: {exc}")
+
+
+class UpdateControlsBody(BaseModel):
+    settings: dict[str, Any]
+
+
+@app.get("/api/instances/{instance_id}/update-controls", dependencies=[Depends(require_token)])
+def api_update_controls(instance_id: str):
+    return _integration_setup_response({"settings":update_controls(_installed_record(instance_id).get("update_controls") or {})})
+
+
+@app.put("/api/instances/{instance_id}/update-controls", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_save_update_controls(instance_id: str, body: UpdateControlsBody):
+    _ensure_instance_idle(instance_id)
+    try:
+        value = update_controls(body.settings)
+    except (ValueError,TypeError,AttributeError) as exc:
+        raise HTTPException(400,str(exc))
+    with _state_lock:
+        state = load_state()
+        rec = state["integrations"].get(instance_id)
+        if not rec:
+            raise HTTPException(404,"Unknown instance")
+        if value["channel"] in ("branch","commit") and not all(owner_repo(rec.get("repository") or "")):
+            raise HTTPException(400,"GitHub source required for Git channels")
+        if value["channel"] == "image" and external_runtime_profile(entry_from_record(rec)).get("patch_driver_metadata"):
+            raise HTTPException(400,"This integration requires source driver metadata patching")
+        rec["update_controls"] = value
+        save_state(state)
+    record_event("state",instance_id,"Update controls changed")
+    return {"settings":value}
+
+
+def _archive_deployment(iid, journal, previous, existing):
+    if not previous:
+        return
+    rec = dict(previous)
+    if existing is not None:
+        rec["image_id"] = existing.image.id
+    file = retain_snapshot(SNAPSHOT_DIR,iid,journal,rec)
+    if rec.get("image_id"):
+        image = get_docker().images.get(rec["image_id"])
+        image.tag("uc-history/"+iid, tag=file.name.removesuffix(".tar.gz").lower())
+    _operations().archive(iid,file.name,rec)
+    retained = {p.name.removesuffix(".tar.gz").lower() for p in list_snapshots(SNAPSHOT_DIR,iid)}
+    # Drop only our own old retention tags, not images used by other deployments.
+    try:
+        for image in get_docker().images.list(name="uc-history/"+iid):
+            for tag in image.tags:
+                if tag.startswith("uc-history/"+iid+":") and tag.rsplit(":",1)[1] not in retained:
+                    get_docker().images.remove(tag,force=False)
+    except Exception:
+        pass
+
+
+@app.get("/api/instances/{instance_id}/deployment-history", dependencies=[Depends(require_token)])
+def api_deployment_history(instance_id: str):
+    rec = _installed_record(instance_id)
+    snapshots = {p.name for p in list_snapshots(SNAPSHOT_DIR,instance_id)}
+    rows = _operations().deployments(instance_id)
+    for row in rows:
+        row["snapshot_available"] = row["snapshot"] in snapshots
+        try:
+            row["image_available"] = bool(row["image_id"] and get_docker().images.get(row["image_id"]))
+        except Exception:
+            row["image_available"] = False
+        row["rollback_available"] = row["snapshot_available"] and row["image_available"]
+    return _integration_setup_response({"active":{k:rec.get(k) for k in ("version","image_id","source_commit","source","updated_at")},"history":rows})
+
+
+def _read_snapshot_record(file, iid):
+    import tarfile
+    with tarfile.open(file,"r:gz") as archive:
+        member = archive.getmember(iid+"/instance.json")
+        if not member.isfile() or member.size > 2*1024*1024:
+            raise ValueError("Invalid historical deployment record")
+        rec = json.load(archive.extractfile(member))
+    if rec.get("id") != iid:
+        raise ValueError("Historical deployment identity mismatch")
+    return rec
+
+
+def _rollback_worker(current, previous, stream, job):
+    try:
+        iid = current["id"]
+        job.redact = tuple((previous.get("env") or {}).values())
+        job.source_commit = previous.get("source_commit")
+        job.channel_digest = previous.get("channel_digest")
+        _run_container(entry_from_record(previous),iid,current.get("instance",1),previous["image_id"],
+                       previous.get("source","image"),current["port"],previous.get("env") or {},
+                       previous.get("entrypoint") or None,job,previous.get("version") or "latest",
+                       previous.get("stack"),selection=version_selection(previous),
+                       advanced_runtime=previous.get("advanced_runtime") or {},
+                       prepare_change=lambda:restore_instance_backup(stream,_deployment_paths(iid),replace=True))
+        job.finish("success")
+    except Exception as exc:
+        job.finish("error",f"Historical rollback failed: {exc}")
+    finally:
+        stream.close()
+
+
+@app.post("/api/instances/{instance_id}/deployment-history/{snapshot}/rollback", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_historical_rollback(instance_id: str, snapshot: str):
+    _ensure_instance_idle(instance_id)
+    current = _installed_record(instance_id)
+    try:
+        file = snapshot_path(SNAPSHOT_DIR,instance_id,snapshot)
+        previous = _read_snapshot_record(file,instance_id)
+        if previous.get("driver_id") != current.get("driver_id"):
+            raise ValueError("Historical driver identity differs")
+        get_docker().images.get(previous["image_id"])
+        runtime = _validated_runtime(entry_from_record(previous),current["port"],previous.get("advanced_runtime"),check_devices=True)
+        ports = _reserve_mappings(instance_id,runtime,current)
+    except Exception as exc:
+        raise HTTPException(409,f"Historical deployment unavailable ({type(exc).__name__})")
+    stream = file.open("rb")
+    try:
+        job = new_job("historical-rollback",instance_id,current["port"])
+        job.extra_ports = ports
+    except Exception:
+        stream.close()
+        raise
+    threading.Thread(target=_rollback_worker,args=(current,previous,stream,job),daemon=True).start()
+    return {"job_id":job.id}
+
+
+class PresentationBody(BaseModel):
+    settings: dict[str, Any]
+
+
+@app.put("/api/instances/{instance_id}/presentation", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_instance_presentation(instance_id: str, body: PresentationBody):
+    _ensure_instance_idle(instance_id)
+    try:
+        value = presentation(body.settings)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+    with _state_lock:
+        state = load_state()
+        rec = state["integrations"].get(instance_id)
+        if not rec:
+            raise HTTPException(404,"Unknown instance")
+        rec["presentation"] = value
+        rec["label"] = value["label"] or instance_label(rec.get("name") or instance_id,rec.get("instance",1))
+        save_state(state)
+    return {"settings":value,"label":rec["label"]}
+
+
 # ---- comprehensive health overview ------------------------------------------
 
 
@@ -5526,6 +5842,7 @@ def api_prune(options: PruneOptions | None = None) -> dict[str, Any]:
         raise HTTPException(503, "Docker is not available")
     client = get_docker()
     in_use = {rec.get("image") for rec in load_state()["integrations"].values()}
+    protected_ids = {rec.get("image_id") for rec in load_state()["integrations"].values()} | {d.get("image_id") for d in _operations().deployments()}
     removed: list[str] = []
     reclaimed = 0
     if options.unused_local:
@@ -5533,7 +5850,7 @@ def api_prune(options: PruneOptions | None = None) -> dict[str, Any]:
             for img in client.images.list():
                 tags = img.tags or []
                 local = [t for t in tags if t.startswith("uc-local/")]
-                if local and not any(t in in_use for t in tags):
+                if local and img.id not in protected_ids and not any(t in in_use or t.startswith("uc-history/") for t in tags):
                     try:
                         client.images.remove(img.id, force=True)
                         removed.extend(local)
@@ -5664,7 +5981,7 @@ def _auto_update_instance(iid: str, target: str) -> None:
             if not rec:
                 return
             upd = compute_update(rec)
-            if not update_due(update_policy(rec), upd) or upd.get("latest_version") != target:
+            if upd.get("blocked") or not update_due(update_policy(rec), upd) or upd.get("latest_version") != target:
                 return
             container = _container_for(iid)
             if container is None or container.status != "running":
@@ -5814,14 +6131,14 @@ def _alert_monitor() -> None:
                     if upd.get("update_available"):
                         target = upd.get("latest_version")
                         policy = update_policy(rec)
-                        if update_due(policy, upd) and target and iid not in _autoupdate_inflight and time.monotonic() >= _autoupdate_retry_after.get(iid, 0):
+                        if not upd.get("blocked") and update_due(policy, upd) and target and iid not in _autoupdate_inflight and time.monotonic() >= _autoupdate_retry_after.get(iid, 0):
                             container = _container_for(iid)
                             if container is None or container.status != "running":
                                 continue
                             _autoupdate_inflight.add(iid)
                             threading.Thread(target=_auto_update_instance,
                                              args=(iid, target), daemon=True).start()
-                        elif policy.get("mode") == "notify" and (iid, target) not in _notified_updates:
+                        elif not upd.get("blocked") and policy.get("mode") == "notify" and (iid, target) not in _notified_updates:
                             _notified_updates.add((iid, target))
                             record_event("update", iid,
                                          f"update available for {rec.get('label', iid)}: "
