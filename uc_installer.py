@@ -44,6 +44,7 @@ from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Upload
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from dashboard_cache import Snapshot
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -142,6 +143,8 @@ def record_event(kind: str, instance_id: str | None, message: str) -> None:
                 EVENTS_FILE.write_text("\n".join(lines) + "\n")
     except Exception:  # noqa: BLE001
         pass
+    if kind == "register":
+        _request_snapshots("remotes")
     category = _KIND_TO_CATEGORY.get(kind)
     if category:
         try:
@@ -402,6 +405,7 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
         tmp.chmod(0o600)
         tmp.replace(SETTINGS_FILE)
     _settings_cache = cur
+    _request_snapshots("registry", "updates", "health", "self_update", "builds", "overview", "diagnostics")
     return cur
 
 
@@ -453,6 +457,7 @@ def save_state(state: dict[str, Any]) -> None:
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=2))
     tmp.replace(STATE_FILE)
+    _request_snapshots("runtime", "stats", "updates")
 
 
 def record_integration(record: dict[str, Any]) -> None:
@@ -499,6 +504,7 @@ def save_remotes(data: dict[str, Any]) -> None:
         os.chmod(REMOTES_FILE, 0o600)  # credentials live here
     except OSError:
         pass
+    _request_snapshots("remotes", "overview", "diagnostics")
 
 
 def _mask(remote: dict[str, Any]) -> dict[str, Any]:
@@ -559,7 +565,7 @@ def remote_request(remote: dict[str, Any], method: str, path: str,
 
 
 def remote_all_drivers(remote: dict[str, Any], driver_type: str | None = None,
-                       timeout: float = 10.0) -> list[dict[str, Any]]:
+                       timeout: float = 10.0, strict: bool = False) -> list[dict[str, Any]]:
     """Fetch the remote's full driver list.
 
     GET /intg/drivers defaults to limit=10, so an unpaginated call only returns
@@ -575,12 +581,22 @@ def remote_all_drivers(remote: dict[str, Any], driver_type: str | None = None,
             path += f"&driver_type={driver_type}"
         r = remote_request(remote, "GET", path, timeout=timeout)
         if r.status_code >= 400:
+            if strict:
+                r.raise_for_status()
             break
         try:
             data = r.json()
         except Exception:  # noqa: BLE001
+            if strict:
+                raise
             break
-        if not isinstance(data, list) or not data:
+        if not isinstance(data, list):
+            if strict:
+                raise ValueError("Invalid driver list")
+            break
+        if not data:
+            if strict and r.headers.get("Pagination-Count") and len(out) < int(r.headers["Pagination-Count"]):
+                raise RuntimeError("Incomplete driver list")
             break
         out.extend(data)
         try:
@@ -590,6 +606,8 @@ def remote_all_drivers(remote: dict[str, Any], driver_type: str | None = None,
         if len(out) >= total:
             break
         page += 1
+    if strict and page > 30:
+        raise RuntimeError("Driver pagination limit exceeded")
     return out
 
 
@@ -1732,6 +1750,7 @@ class Job:
             if status == "success":
                 self.progress = 100
             self.updated = time.time()
+        _request_snapshots("runtime", "stats", "remotes", "updates", "overview")
 
     def to_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -2979,8 +2998,7 @@ def require_token(authorization: str | None = Header(default=None),
 app = FastAPI(title="UC External Integration Installer", version=APP_VERSION)
 
 
-@app.get("/api/health")
-def health() -> dict[str, Any]:
+def _collect_health() -> dict[str, Any]:
     reg_ok, version, count = True, None, 0
     try:
         data = fetch_registry()
@@ -3008,8 +3026,7 @@ def health() -> dict[str, Any]:
     }
 
 
-@app.get("/api/update/status", dependencies=[Depends(require_token)])
-def api_update_status() -> dict[str, Any]:
+def _collect_update_status() -> dict[str, Any]:
     cur = current_commit()
     settings = load_settings()
     dev = bool(settings.get("dev_builds", False))
@@ -3038,9 +3055,8 @@ def api_update_status() -> dict[str, Any]:
         info["error"] = str(exc)
     return info
 
-@app.get("/api/update/builds", dependencies=[Depends(require_token)])
 @self_update_cached
-def api_update_builds() -> dict[str, Any]:
+def _collect_update_builds() -> dict[str, Any]:
     """List Git refs even when release metadata cannot be retrieved."""
     dev = bool(load_settings().get("dev_builds", False))
     refs: list[dict[str, Any]] = []
@@ -3105,12 +3121,12 @@ def _installed_ids() -> set[str]:
     return set(load_state()["integrations"].keys())
 
 
-@app.get("/api/registry", dependencies=[Depends(require_token)])
-def api_registry(refresh: bool = False) -> dict[str, Any]:
+def _collect_registry(refresh: bool = False) -> dict[str, Any]:
     data = fetch_registry(force=refresh)
-    if refresh:
-        with _versions_lock:
-            _versions_cache.clear()
+    return _registry_view(data)
+
+
+def _registry_view(data):
     installed = _installed_ids()
     cats = {c["id"]: c for c in data.get("categories", [])}
     devs = {d["name"]: d for d in data.get("developers", [])}
@@ -3142,9 +3158,10 @@ def api_registry(refresh: bool = False) -> dict[str, Any]:
     }
 
 
-@app.get("/api/installed", dependencies=[Depends(require_token)])
-def api_installed() -> list[dict[str, Any]]:
+def _collect_installed() -> list[dict[str, Any]]:
     state = load_state()
+    if not docker_available():
+        raise RuntimeError("Docker unavailable")
     result = []
     for integration_id, rec in state["integrations"].items():
         status, health_status = "unknown", None
@@ -3382,6 +3399,7 @@ def _lifecycle(instance_id: str, action: str) -> dict[str, str]:
         if any(j.integration_id == instance_id and j.status == "running" for j in JOBS.values()):
             raise HTTPException(409, "Instance operation in progress")
     getattr(c, action)()
+    _request_snapshots("runtime", "stats", "overview")
     record_event("lifecycle", instance_id, f"{action} requested")
     return {"status": "ok", "action": action}
 
@@ -3457,8 +3475,7 @@ def api_logs_stream(instance_id: str, tail: int = 200):
 # ---- versions & update detection -------------------------------------------
 
 
-@app.get("/api/integrations/{integration_id}/versions", dependencies=[Depends(require_token)])
-def api_versions(integration_id: str) -> dict[str, Any]:
+def _collect_versions(integration_id: str) -> dict[str, Any]:
     entry = resolve_integration_entry(integration_id)
     if entry is None:
         raise HTTPException(404, "Unknown integration")
@@ -3473,8 +3490,7 @@ def api_versions(integration_id: str) -> dict[str, Any]:
     }
 
 
-@app.get("/api/updates", dependencies=[Depends(require_token)])
-def api_updates() -> dict[str, Any]:
+def _collect_updates() -> dict[str, Any]:
     out: dict[str, Any] = {}
     for integration_id, rec in load_state()["integrations"].items():
         try:
@@ -3680,7 +3696,7 @@ def _refresh_stats() -> None:
 
             with cf.ThreadPoolExecutor(max_workers=min(8, len(running))) as ex:
                 futs = [ex.submit(_work, it) for it in running]
-                for fut in cf.as_completed(futs, timeout=12):
+                for fut in cf.as_completed(futs):
                     try:
                         iid, s = fut.result()
                         data[iid].update(s)
@@ -3696,16 +3712,8 @@ def _refresh_stats() -> None:
 
 @app.get("/api/stats", dependencies=[Depends(require_token)])
 def api_stats() -> dict[str, Any]:
-    """Cached per-integration health/usage. Refreshed in the background so the
-    request never blocks on Docker stats sampling."""
-    if not docker_available():
-        return {}
-    with _stats_lock:
-        stale = time.time() - _stats_cache["ts"] > 4
-        if stale and not _stats_cache["refreshing"]:
-            _stats_cache["refreshing"] = True
-            threading.Thread(target=_refresh_stats, daemon=True).start()
     return _stats_cache["data"]
+
 
 
 # ---- remotes ---------------------------------------------------------------
@@ -3807,36 +3815,58 @@ def refresh_remote_registrations(previous, current, entry, job, only_remote=None
                 _remote_drivers_cache.pop(rid, None)
 
 
-@app.get("/api/registrations", dependencies=[Depends(require_token)])
-def api_registrations() -> dict[str, list[dict[str, Any]]]:
-    """Map of installed instance id -> the remotes it's registered on."""
+def _remote_identity(remote):
+    import hashlib
+    return hashlib.sha256(json.dumps(remote, sort_keys=True).encode()).hexdigest()
+
+
+def _collect_remote_snapshot():
+    from concurrent.futures import ThreadPoolExecutor
     remotes = load_remotes()["remotes"]
-    state = load_state()["integrations"]
-    result: dict[str, list[dict[str, Any]]] = {iid: [] for iid in state}
+    previous, _ = _snapshots["remotes"].read()
+    previous = previous or {}
+    def read_remote(item):
+        rid, remote = item
+        identity = _remote_identity(remote)
+        started = time.monotonic()
+        try:
+            drivers = remote_all_drivers(remote, timeout=5.0, strict=True)
+            advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
+            return rid, {"identity": identity, "drivers": drivers, "advertise": advertise,
+                         "reachable": True, "latency_ms": round((time.monotonic()-started)*1000),
+                         "updated_at": time.time()}
+        except Exception:
+            old = previous.get(rid, {})
+            old = old if old.get("identity") == identity else {}
+            return rid, {**old, "identity": identity, "reachable": False,
+                         "error": "Remote unreachable", "latency_ms": None}
+    if not remotes:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(8, len(remotes))) as executor:
+        return dict(executor.map(read_remote, remotes.items()))
+
+
+def api_registrations() -> dict[str, list[dict[str, Any]]]:
+    remotes = load_remotes()["remotes"]
+    records = load_state()["integrations"]
+    result = {iid: [] for iid in records}
+    snapshot, _ = _snapshots["remotes"].read()
     for rid, remote in remotes.items():
-        drivers = [d for d in _remote_drivers(remote) if isinstance(d, dict)]
-        advertise = remote.get("advertise_ip") or detect_host_ip(remote["host"])
-        for iid, rec in state.items():
-            expected_url = None
-            if advertise:
-                entry = resolve_integration_entry(rec.get("integration_id", iid)) or entry_from_record(rec)
-                expected_url = build_driver_payload(
-                    entry, rec, advertise, int(rec.get("port") or 0)
-                )["driver_url"]
-            if any(_driver_is_ours(d, rec, expected_url) for d in drivers):
-                driver = next(d for d in drivers if _driver_is_ours(d, rec, expected_url))
+        data = (snapshot or {}).get(rid, {})
+        if data.get("identity") != _remote_identity(remote):
+            continue
+        drivers = [d for d in data.get("drivers", []) if isinstance(d, dict)]
+        advertise = data.get("advertise")
+        for iid, rec in records.items():
+            entry = entry_from_record(rec)
+            expected_url = build_driver_payload(entry, rec, advertise, int(rec.get("port") or 0))["driver_url"] if advertise else None
+            driver = next((d for d in drivers if _driver_is_ours(d, rec, expected_url)), None)
+            if driver:
                 reported = driver.get("version")
                 result[iid].append({"remote_id": rid, "remote_name": remote.get("name", rid),
-                                    "version": str(reported or ""),
+                                    "version": str(reported or ""), "stale": not data.get("reachable"),
                                     "version_mismatch": bool(reported and rec.get("version") not in (None, "latest", "") and str(reported).lstrip("v") != str(rec.get("version")).lstrip("v"))})
     return result
-
-
-def _get_remote_or_404(rid: str) -> dict[str, Any]:
-    remote = load_remotes()["remotes"].get(rid)
-    if remote is None:
-        raise HTTPException(404, "Unknown remote")
-    return remote
 
 
 @app.get("/api/remotes", dependencies=[Depends(require_token)])
@@ -3931,8 +3961,7 @@ def api_remotes_test(rid: str) -> dict[str, Any]:
     return {"ok": True, "driver_count": total}
 
 
-@app.get("/api/remotes/{rid}/drivers", dependencies=[Depends(require_token)])
-def api_remotes_drivers(rid: str) -> Any:
+def _collect_remotes_drivers(rid: str) -> Any:
     remote = _get_remote_or_404(rid)
     try:
         return remote_all_drivers(remote)
@@ -4196,43 +4225,22 @@ def _managed_docker_health() -> dict[str, Any]:
 
 def _remote_health_overview() -> list[dict[str, Any]]:
     remote_data = load_remotes()
-    items = list(remote_data.get("remotes", {}).items())
-    active = remote_data.get("active")
-    if not items:
-        return []
-
-    def check(item: tuple[str, dict[str, Any]]) -> dict[str, Any]:
-        rid, remote = item
-        started = time.perf_counter()
-        reachable = False; status_code = None; drivers = 0; error = None
-        try:
-            response = remote_request(remote, "GET", "/intg/drivers?limit=100&page=1", timeout=3.0)
-            status_code = response.status_code
-            reachable = response.status_code < 400
-            if reachable:
-                try:
-                    drivers = int(response.headers.get("Pagination-Count", len(response.json() or [])))
-                except Exception:
-                    drivers = 0
-        except Exception as exc:
-            error = str(exc)
-        latency = round((time.perf_counter() - started) * 1000)
-        return {
-            "id": rid, "name": remote.get("name") or rid,
-            "address": f"{remote.get('scheme', 'http')}://{remote.get('host')}:{remote.get('port')}",
-            "reachable": reachable, "latency_ms": latency, "status_code": status_code,
-            "drivers": drivers, "active": rid == active,
-            "auth": "API key" if remote.get("api_key") else "PIN",
-            "error": error,
-        }
-
-    import concurrent.futures as cf
-    with cf.ThreadPoolExecutor(max_workers=min(8, len(items))) as executor:
-        return list(executor.map(check, items))
+    snapshot, _ = _snapshots["remotes"].read()
+    result = []
+    for rid, remote in remote_data["remotes"].items():
+        data = (snapshot or {}).get(rid, {})
+        if data.get("identity") != _remote_identity(remote):
+            data = {}
+        result.append({"id": rid, "name": remote.get("name") or rid,
+                       "address": f"{remote.get('scheme', 'http')}://{remote.get('host')}:{remote.get('port')}",
+                       "reachable": data.get("reachable"), "latency_ms": data.get("latency_ms"),
+                       "status_code": 200 if data.get("reachable") else None,
+                       "drivers": len(data.get("drivers", [])), "active": rid == remote_data.get("active"),
+                       "auth": "API key" if remote.get("api_key") else "PIN", "error": data.get("error")})
+    return result
 
 
-@app.get("/api/health/overview", dependencies=[Depends(require_token)])
-def api_health_overview() -> dict[str, Any]:
+def _collect_health_overview() -> dict[str, Any]:
     disk = shutil.disk_usage(DATA_DIR)
     try:
         load1, load5, load15 = os.getloadavg()
@@ -4332,8 +4340,7 @@ def api_registration_preflight(rid: str, instance_id: str) -> dict[str, Any]:
             "driver_id": payload["driver_id"], "driver_url": payload["driver_url"], "issues": issues}
 
 
-@app.get("/api/diagnostics", dependencies=[Depends(require_token)])
-def api_diagnostics() -> dict[str, Any]:
+def _collect_diagnostics() -> dict[str, Any]:
     docker_version = None
     disk = shutil.disk_usage(DATA_DIR)
     try:
@@ -4341,14 +4348,7 @@ def api_diagnostics() -> dict[str, Any]:
     except Exception:
         pass
     remotes = load_remotes()
-    remote_summary = []
-    for rid, r in remotes.get("remotes", {}).items():
-        ok = False
-        try:
-            ok = remote_request(r, "GET", "/intg/drivers?limit=1", timeout=2.0).status_code < 400
-        except Exception:
-            pass
-        remote_summary.append({"id": rid, "name": r.get("name"), "reachable": ok})
+    remote_summary = [{"id":r["id"], "name":r["name"], "reachable":r["reachable"]} for r in _remote_health_overview()]
     recent_errors = [e for e in load_events(200) if e.get("kind") == "error"][:20]
     return {
         "installer_version": app.version,
@@ -4844,6 +4844,233 @@ def _alert_monitor() -> None:
         time.sleep(60)
 
 
+
+# ---- Backend-owned dashboard snapshots ------------------------------------
+# Data reads are local only. Live network checks remain in explicit mutations,
+# connection tests, logs and installer/build operations.
+_snapshots = {}
+_version_requests = set()
+_version_requests_lock = threading.Lock()
+
+
+def _request_snapshots(*names):
+    for name in names:
+        slot = _snapshots.get(name)
+        if slot is not None:
+            slot.request()
+
+
+def _cached_registry_seed():
+    try:
+        if REGISTRY_CACHE.exists():
+            return _registry_view(json.loads(REGISTRY_CACHE.read_text()))
+    except Exception:
+        pass
+    return {"integrations": [], "categories": [], "developers": {}, "stale": True}
+
+
+def _collect_registry_snapshot():
+    result = _collect_registry(refresh=True)
+    return {**result, "source": registry_url_val()}
+
+
+def _collect_runtime_snapshot():
+    return {r["id"]: {k:r.get(k) for k in ("status", "health", "restart_count", "last_error", "exit_code")}
+            | {"updated_at":r.get("updated_at")} for r in _collect_installed()}
+
+
+def _collect_stats_snapshot():
+    _refresh_stats()
+    return _stats_cache["data"]
+
+
+def _collect_version_snapshot():
+    # The complete unfolded.tools catalog supplies release metadata in bulk.
+    # Only installed/custom or explicitly requested missing repositories use
+    # GitHub fallback; do not query hundreds of repos on startup.
+    registry = _registry_cache or {}
+    entries = {e["id"]: e for e in registry.get("integrations", []) if e.get("id")}
+    state = load_state()["integrations"]
+    for rec in state.values():
+        iid = rec.get("integration_id", rec["id"])
+        entries.setdefault(iid, entry_from_record(rec))
+    with _version_requests_lock:
+        requested = set(_version_requests)
+    previous, _ = _snapshots["versions"].read()
+    result = {}
+    installed = {rec.get("integration_id", rec["id"]) for rec in state.values()}
+    for iid, entry in entries.items():
+        rows = registry_versions(entry)
+        if rows or registry.get("versions_complete") is True and iid not in installed:
+            result[iid] = {"versions": rows, "repository":entry.get("repository")}
+        elif iid in installed or iid in requested:
+            rows = repo_versions(entry.get("repository") or "")
+            result[iid] = {"versions": rows, "repository":entry.get("repository")}
+        elif iid in (previous or {}):
+            old = previous[iid]
+            if old.get("repository") == entry.get("repository"):
+                result[iid] = old
+    return result
+
+
+def _cached_meta(name):
+    return _snapshots[name].read()[1]
+
+
+def _snapshot_value(name, default):
+    value, _ = _snapshots[name].read()
+    return default if value is None else value
+
+
+def _health_local():
+    return {"token_required": bool(token_val()), "setup_complete": load_settings()["setup_complete"],
+            "port_start": get_port_start(), "data_dir": str(DATA_DIR),
+            "host_arch": platform.machine(), "archive_supported": platform.machine().lower() in ("aarch64","arm64"),
+            "bind_host": os.environ.get("UC_INSTALLER_HOST","0.0.0.0"),
+            "bind_port": int(os.environ.get("UC_INSTALLER_PORT","8900"))}
+
+
+@app.get("/api/health")
+def health():
+    return {**_snapshot_value("health", {}), **_health_local(), "cache":_cached_meta("health")}
+
+
+@app.get("/api/registry", dependencies=[Depends(require_token)])
+def api_registry(refresh: bool = False):
+    if refresh:
+        ticket = _snapshots["registry"].request()
+    else:
+        ticket = None
+    data = _snapshot_value("registry", {"integrations":[], "categories":[], "developers":{}})
+    meta = _cached_meta("registry")
+    if data.get("source") not in (None, registry_url_val()):
+        data = {"integrations":[], "categories":[], "developers":{}, "stale":True}
+    installed = _installed_ids()
+    return {**data, "integrations":[{**i,"installed":i["id"] in installed} for i in data.get("integrations",[])],
+            "stale":bool(data.get("stale") or meta["error"]), "cache":meta, "refresh_ticket":ticket}
+
+
+@app.get("/api/installed", dependencies=[Depends(require_token)])
+def api_installed():
+    runtime = _snapshot_value("runtime", {})
+    result = []
+    for iid, rec in load_state()["integrations"].items():
+        cached = runtime.get(iid, {})
+        if cached.get("updated_at") != rec.get("updated_at"):
+            cached = {}
+        result.append({**rec, "status":cached.get("status","unknown"), "health":cached.get("health"),
+                       "restart_count":cached.get("restart_count",0), "exit_code":cached.get("exit_code"),
+                       "last_error":cached.get("last_error","")})
+    return sorted(result,key=lambda r:r.get("name","").lower())
+
+
+@app.get("/api/updates", dependencies=[Depends(require_token)])
+def api_updates():
+    data = _snapshot_value("updates", {})
+    return {iid:row for iid,rec in load_state()["integrations"].items()
+            if (row:=data.get(iid)) and row.get("installed_version")== (rec.get("version") or "latest")}
+
+
+@app.get("/api/registrations", dependencies=[Depends(require_token)])
+def api_registrations_endpoint():
+    return api_registrations()
+
+
+@app.get("/api/remotes/{rid}/drivers", dependencies=[Depends(require_token)])
+def api_remotes_drivers(rid: str):
+    remote = _get_remote_or_404(rid)
+    data = _snapshot_value("remotes", {}).get(rid,{})
+    if data.get("identity") != _remote_identity(remote) or "drivers" not in data:
+        _snapshots["remotes"].request()
+        raise HTTPException(503,"Remote driver information not yet available; retry shortly")
+    return data["drivers"]
+
+
+@app.get("/api/integrations/{integration_id}/versions", dependencies=[Depends(require_token)])
+def api_versions(integration_id: str):
+    data = _snapshot_value("versions", {}).get(integration_id)
+    if data is None:
+        # Keep the select responsive; a first lookup for an uncached custom
+        # integration is populated by the worker, not by the HTTP request.
+        with _version_requests_lock:
+            _version_requests.add(integration_id)
+        if not _cached_meta("versions")["refreshing"]:
+            _snapshots["versions"].request()
+    rec = next((r for r in load_state()["integrations"].values()
+                if r.get("integration_id",r["id"])==integration_id),None)
+    return {"current":(rec or {}).get("version"),"installed":rec is not None,
+            "versions":[{"tag":"latest","published_at":None,"prerelease":False}]+(data or {}).get("versions",[]),
+            "pending":data is None and _cached_meta("versions")["refreshing"]}
+
+
+@app.get("/api/update/status", dependencies=[Depends(require_token)])
+def api_update_status(refresh: bool = False):
+    ticket = _snapshots["self_update"].request() if refresh else None
+    data = _snapshot_value("self_update", {})
+    meta = _cached_meta("self_update")
+    if not data or data.get("repo") != update_repo() or data.get("branch") != update_branch() or data.get("dev_builds") != bool(load_settings().get("dev_builds")):
+        data = {"repo":update_repo(),"branch":update_branch(),"current":{},"update_available":False,
+                "warning":"Installer update status is being collected"}
+    return {**data,"cache":meta,"refresh_ticket":ticket}
+
+
+@app.get("/api/update/builds", dependencies=[Depends(require_token)])
+def api_update_builds():
+    data = _snapshot_value("builds", {})
+    if not data or data.get("repo") != update_repo() or data.get("dev_builds") != bool(load_settings().get("dev_builds")):
+        data = {"repo":update_repo(),"configured_branch":update_branch(),"current":{},"refs":[],
+                "dev_builds":bool(load_settings().get("dev_builds")),"error":"Build information is being collected"}
+    return {**data,"cache":_cached_meta("builds")}
+
+
+@app.get("/api/health/overview", dependencies=[Depends(require_token)])
+def api_health_overview():
+    data = _snapshot_value("overview", None)
+    if data is None:
+        raise HTTPException(503,"Host health snapshot is being collected")
+    return {**data,"cache":_cached_meta("overview")}
+
+
+@app.get("/api/diagnostics", dependencies=[Depends(require_token)])
+def api_diagnostics():
+    data = _snapshot_value("diagnostics", None)
+    if data is None:
+        raise HTTPException(503,"Diagnostics snapshot is being collected")
+    return {**data,"cache":_cached_meta("diagnostics")}
+
+
+@app.get("/api/dashboard", dependencies=[Depends(require_token)])
+def api_dashboard():
+    # One coherent response assembled from local state and published snapshots.
+    # No HTTP, Docker or Git command is executed here.
+    return {"installed":api_installed(), "registry":api_registry(),
+            "registrations":api_registrations(), "stats":api_stats(),
+            "updates":api_updates(), "remotes":api_remotes_list(),
+            "remote_health":_remote_health_overview(),
+            "health":health(), "installer_update":api_update_status(),
+            "cache":{name:slot.read()[1] for name,slot in _snapshots.items()}}
+
+
+def _start_snapshot_workers():
+    _snapshots.update({
+        "runtime":Snapshot(_collect_runtime_snapshot,3,{}),
+        "stats":Snapshot(_collect_stats_snapshot,5,{}),
+        "remotes":Snapshot(_collect_remote_snapshot,15,{}),
+        "registry":Snapshot(_collect_registry_snapshot,300,_cached_registry_seed(),
+                            lambda:_request_snapshots("versions","updates","health")),
+        "versions":Snapshot(_collect_version_snapshot,300,{}),
+        "updates":Snapshot(_collect_updates,60,{}),
+        "health":Snapshot(_collect_health,15,{}),
+        "self_update":Snapshot(_collect_update_status,120,{}),
+        "builds":Snapshot(_collect_update_builds,300,{}),
+        "overview":Snapshot(_collect_health_overview,10),
+        "diagnostics":Snapshot(_collect_diagnostics,30),
+    })
+    for slot in _snapshots.values():
+        slot.start()
+
+
+
 # ---- static frontend -------------------------------------------------------
 
 if STATIC_DIR.exists():
@@ -4865,10 +5092,15 @@ def index():
 registry_commit()  # warm the registry-commit cache in the background
 
 # Adopt any orphaned managed containers into state on startup.
-try:
-    reconcile_state()
-except Exception:  # noqa: BLE001
-    pass
+def _startup_reconcile():
+    try:
+        with _allocation_lock:
+            reconcile_state()
+    except Exception:
+        pass
+
+threading.Thread(target=_startup_reconcile, daemon=True).start()
+_start_snapshot_workers()
 
 # Health-transition + update-available monitor (records events; notifies when a
 # webhook is configured via the GUI or UC_INSTALLER_ALERT_WEBHOOK).
