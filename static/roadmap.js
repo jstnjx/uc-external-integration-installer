@@ -200,8 +200,15 @@
     for(const [title,ids] of groups){const group=el('div',null,'roadmap-nav-group');group.setAttribute('role','group');group.setAttribute('aria-label',title);for(const id of ids){const node=E(id);if(node)group.append(node);}tabs.append(group);}
     const header=document.querySelector('.header-actions');
     const action=(label,icon,fn)=>{const b=btn('',fn);b.className='nav-action';b.title=label;b.setAttribute('aria-label',label);const glyph=el('span',icon,'material-symbols-outlined');glyph.setAttribute('aria-hidden','true');b.append(glyph,el('b',label));header?.append(b);return b;};
-    action('Operations','list_alt',()=>openOperationHistory());
-    action('Support bundle','download',()=>openSupportBundle());
+    const more=el('details',null,'header-more'),summary=el('summary',null,'nav-action');summary.setAttribute('aria-label','More tools');summary.title='More tools';summary.append(el('span','more_horiz','material-symbols-outlined'),el('b','More'));
+    const menu=el('div',null,'header-more-menu');
+    const item=(label,fn)=>{const b=btn(label,()=>{more.open=false;fn();});menu.append(b);};
+    item('Operations history',()=>openOperationHistory());
+    item('Support bundle',()=>openSupportBundle());
+    if(token())item('Sign out',async()=>{try{await api('/api/session',{method:'DELETE'});}finally{sessionStorage.removeItem('uc_session');localStorage.removeItem('uc_token');location.reload();}});
+    more.append(summary,menu);header?.append(more);
+    document.addEventListener('pointerdown',e=>{if(!more.contains(e.target))more.open=false;});
+    document.addEventListener('keydown',e=>{if(e.key==='Escape')more.open=false;});
   }
   window.toggleInstalledFilters=()=>{
     const panel=E('installedFilterPanel'),button=E('installedFilterToggle');
@@ -218,7 +225,7 @@
   // Common search + keyboard navigation, including actual integration actions.
   let palette=null;
   const nav=[
-    ['Installed integrations','containers list',()=>switchTab('installed')],['Browse registry','install catalog',()=>switchTab('browse')],['Updates','releases versions',()=>switchTab('updates')],['Entities','commands',()=>switchTab('entities')],['Registrations','remote matrix repair',()=>switchTab('matrix')],['Remotes','devices',()=>openRemotes()],['Metrics','CPU RAM history',()=>switchTab('metrics')],['Health','diagnostics',()=>openHealth()],['Installer logs','logs',()=>openInstallerLogs()],['Activity','events',()=>openActivity()],['Operations history','jobs queue',()=>openOperationHistory()],['Backups','restore recovery',()=>switchTab('backups')],['Settings','configuration',()=>openMaint()],['Support bundle','export diagnostics',()=>openSupportBundle()]
+    ['Installed integrations','containers list',()=>switchTab('installed')],['Browse registry','install catalog',()=>switchTab('browse')],['Updates','releases versions',()=>switchTab('updates')],['Entities','commands',()=>switchTab('entities')],['Registrations','remote matrix repair',()=>switchTab('matrix')],['Remotes','devices',()=>openRemotes()],['Metrics','CPU RAM history',()=>switchTab('metrics')],['Health','diagnostics',()=>openHealth()],['Installer logs','logs',()=>openInstallerLogs()],['Activity','events',()=>openActivity()],['Operations history','jobs queue',()=>openOperationHistory()],['Backups','restore recovery',()=>switchTab('backups')],['Settings','configuration',()=>openMaint()],['Support bundle','export diagnostics',()=>openSupportBundle()],['Private repositories','github credentials',()=>openRepositoryCredentials()],['Storage usage','disk images',()=>openStorageUsage()],['Export deployment manifest','backup manifest',()=>downloadDeploymentManifest()]
   ];
   window.openCommandPalette=()=>{
     if(palette?.open)return;
@@ -252,26 +259,9 @@
   };
   // Server-sent events over authenticated fetch: no access token in the URL.
   window.roadmapStreamConnected=false;
-  let controller=null,lastEvent=0,streamGeneration=0,latestJobs=new Map(),pendingDashboard=null;
-  const tracked=new Map(),handled=new Set();
+  let controller=null,lastEvent=0,streamGeneration=0,pendingDashboard=null;
   function showConnection(value){const n=E('liveConnectionStatus');if(n)n.textContent=value;}
-  function acceptJobs(jobs){
-    latestJobs=new Map(jobs.map(j=>[j.id,j]));
-    for(const job of jobs){
-      if(job.status==='running'&&!OPERATIONS.has(job.id))addOperation(job.id,job.kind+' · '+job.integration_id);
-      if(!OPERATIONS.has(job.id)&&!tracked.has(job.id))continue;
-      const op=OPERATIONS.get(job.id),status=job.status==='error'?'failed':job.status;
-      if(op?.status!==status||op?.progress!==job.progress||JSON.stringify(op?.lines)!==JSON.stringify(job.lines))updateOperation(job.id,{status,lines:job.lines||[],progress:job.progress||0});
-      if(job.status!=='running'&&tracked.has(job.id)&&!handled.has(job.id)){
-        handled.add(job.id);tracked.delete(job.id);refreshInstalledData(true);
-      }
-    }
-  }
-  const originalFollow=window.followJob;
-  window.followJob=(id,title)=>{
-    if(!window.roadmapStreamConnected)return originalFollow(id,title);
-    addOperation(id,title);tracked.set(id,title);const drawer=E('operationDrawer');drawer?.classList.add('open');drawer?.classList.remove('hidden');if(latestJobs.has(id))acceptJobs([...latestJobs.values()]);
-  };
+  function acceptJobs(jobs){window.applyServerJobs?.(jobs);}
   function handleEvent(event){
     const type=event.split('\n').find(x=>x.startsWith('event: '))?.slice(7),payload=event.split('\n').filter(x=>x.startsWith('data: ')).map(x=>x.slice(6)).join('\n');
     if(!type||!payload)return;
@@ -300,10 +290,7 @@
   setInterval(()=>{
     if(controller&&Date.now()-lastEvent>18000){controller.abort();lastEvent=Date.now();}
     if(pendingDashboard&&!document.querySelector('.workspace-panel.show, .menu.show, dialog[open]')){applyDashboard(pendingDashboard);pendingDashboard=null;}
-    if(!window.roadmapStreamConnected&&tracked.size){for(const id of [...tracked.keys()])api('/api/jobs/'+enc(id)).then(job=>{latestJobs.set(id,job);acceptJobs([...latestJobs.values()]);}).catch(()=>{});}
   },3000);
   groupNavigation();renderPresets();syncOrganization();decorateRows();
-  const logout=document.createElement('button');logout.className='btn secondary';logout.textContent='Sign out';logout.addEventListener('click',async()=>{try{await api('/api/session',{method:'DELETE'});}finally{sessionStorage.removeItem('uc_session');localStorage.removeItem('uc_token');location.reload();}});
-  const header=document.querySelector('.header-actions');logout.className='nav-action';if(header&&token())header.append(logout);
   if(TAB==='matrix')loadUnmatchedRegistrations();
 })();

@@ -63,6 +63,7 @@ function closeAppDialog(result) {
   const back = $('dialogBack');
   if (!back.classList.contains('show')) return;
   back.classList.remove('show');
+  if(back.open)back.close();
   document.removeEventListener('keydown', dialogKeydown);
   const resolve = dialogResolver;
   dialogResolver = null;
@@ -70,10 +71,11 @@ function closeAppDialog(result) {
   dialogPreviousFocus = null;
   if (resolve) resolve(result);
 }
+$('dialogBack').addEventListener('cancel',e=>{e.preventDefault();closeAppDialog({confirmed:false,value:null,checked:false});});
 function dialogBackdropClick(e) { if (e.target === $('dialogBack')) closeAppDialog({ confirmed: false, value: null, checked: false }); }
 function dialogKeydown(e) {
   if (e.key === 'Escape') { e.preventDefault(); closeAppDialog({ confirmed: false, value: null, checked: false }); }
-  if (e.key === 'Enter' && e.target !== $('dialogCancel')) { e.preventDefault(); $('dialogConfirm').click(); }
+  if (e.key === 'Enter' && e.target === $('dialogPromptInput')) { e.preventDefault(); $('dialogConfirm').click(); }
 }
 function openAppDialog(options) {
   const o = Object.assign({
@@ -101,6 +103,7 @@ function openAppDialog(options) {
   $('dialogCheckLabel').textContent = o.checkboxLabel || '';
   $('dialogCheck').checked = !!o.checkboxChecked;
   $('dialogBack').classList.add('show');
+  if(!$('dialogBack').open)$('dialogBack').showModal();
   document.addEventListener('keydown', dialogKeydown);
   return new Promise(resolve => {
     dialogResolver = resolve;

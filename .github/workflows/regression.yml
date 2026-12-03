@@ -76,3 +76,4 @@ jobs:
       - run: python tests/browser/p1_smoke.py
       - run: python tests/browser/p2_smoke.py
       - run: python tests/browser/remaining_smoke.py
+      - run: python tests/browser/responsive_smoke.py

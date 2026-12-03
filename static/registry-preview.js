@@ -120,11 +120,7 @@
     renderOperations();
   });
   $('clearOperationHistory').onclick=clearCompletedOperations;
-  async function pollJobs() {
-    if(polling)return;
-    polling=true;
-    try{
-      const jobs=await api('/api/jobs');
+  window.applyServerJobs=function(jobs){
       window.activeIntegrationJobs = new Set(jobs.filter(j=>j.status==='running').map(j=>j.integration_id));
       let changed=false;
       const ids=new Set(jobs.map(j=>j.id));
@@ -132,6 +128,7 @@
         if(dismissed.has(j.id))continue;
         const old=OPERATIONS.get(j.id);
         const status=j.status==='error'?'failed':j.status;
+        if(old?.serverUpdated!=null&&j.updated<old.serverUpdated)continue;
         if(!old||old.serverUpdated!==j.updated||old.status!==status){
           const o=old||{id:j.id,title:j.kind.replaceAll('-',' ')+' · '+j.integration_id,order:++seq};
           if(old?.status==='running'&&status!=='running')changed=true;
@@ -146,13 +143,19 @@
       previousServerIds=ids;initialized=true;save();renderOperations();
       if(typeof renderUpdates==='function')renderUpdates();
       if(changed)refreshInstalledData(true);
-    }catch(e){/* Retain the last known status during transient disconnections. */}
+
+  };
+  async function pollJobs() {
+    if(polling)return;
+    polling=true;
+    try{window.applyServerJobs(await api('/api/jobs'));}
+    catch(e){/* Retain the last known status during transient disconnections. */}
     finally{polling=false;}
   }
   window.followJob=(id,title)=>{
     addOperation(id,title);
-    drawer.classList.remove('hidden');drawer.classList.add('open');
-    drawer.querySelector('.operation-head')?.setAttribute('aria-expanded','true');
+    drawer.classList.remove('hidden');
+    if(!document.querySelector('dialog[open]')){drawer.classList.add('open');drawer.querySelector('.operation-head')?.setAttribute('aria-expanded','true');}
     pollJobs();
   };
   renderOperations();

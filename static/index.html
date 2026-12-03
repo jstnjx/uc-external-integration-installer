@@ -140,7 +140,7 @@
 </section>
 <section id="backups" style="display:none">
 <div class="section-head"><div><h3>Backups and disaster recovery</h3><p>Encrypted portable archives with exact Docker images, runtime data and installer settings.</p></div><div class="section-actions"><button class="btn btn-line" onclick="openDisasterRestore()">Restore to this host</button><button class="btn btn-primary" onclick="openCreateBackup()">Create backup</button></div></div>
-<div class="backup-tools"><button class="btn btn-line btn-sm" onclick="openBackupSchedule()">Schedule</button><button class="btn btn-line btn-sm" onclick="openBackupDestination()">Destination</button><button class="btn btn-line btn-sm" onclick="downloadDeploymentManifest()">Export manifest</button><button class="btn btn-line btn-sm" onclick="openRepositoryCredentials()">Private repositories</button><button class="btn btn-line btn-sm" onclick="openStorageUsage()">Storage</button></div><div id="backupNotice"></div><p class="hint" id="backupStatus" role="status"></p><div id="backupScheduleSummary" class="p2-section"></div><div id="backupRows" class="rows"></div><div id="restoreRows"></div>
+<div class="backup-tools"><button class="btn btn-line btn-sm" onclick="openBackupSchedule()">Schedule</button><button class="btn btn-line btn-sm" onclick="openBackupDestination()">Destination</button><button class="btn btn-line btn-sm" onclick="downloadDeploymentManifest()">Export manifest</button></div><div id="backupNotice"></div><p class="hint" id="backupStatus" role="status"></p><div id="backupScheduleSummary" class="p2-section"></div><div id="backupRows" class="rows"></div><div id="restoreRows"></div>
 </section>
 </div><div class="workspace-panel" data-workspace-panel="true" id="cfgBack">
 <div class="workspace-view">
@@ -346,6 +346,7 @@
 <div class="field"><label for="settingsRegistry">Registry URL</label><input class="mono" id="settingsRegistry" placeholder="https://unfolded.tools/api/integration_registry"/></div>
 <div class="field"><label for="settingsRegistryKey">unfolded.tools API key <span class="hint">optional</span></label><input id="settingsRegistryKey" type="password" autocomplete="new-password" placeholder="Not configured"/><label class="checkline"><input id="settingsRegistryKeyClear" type="checkbox"/> Remove stored key</label></div>
 <div class="field"><label for="settingsGithubToken">GitHub API token <span class="hint">optional</span></label><input id="settingsGithubToken" type="password" autocomplete="new-password" placeholder="Not configured"/><div class="hint">Used server-side for GitHub release lookups outside the registry and other GitHub API requests. Never returned to the browser.</div><label class="checkline"><input id="settingsGithubTokenClear" type="checkbox"/> Remove stored token</label></div>
+<div class="field"><label>Private repositories</label><div class="hint">Manage credentials scoped to individual GitHub repositories.</div><button class="btn btn-line btn-sm" onclick="openRepositoryCredentials()">Private repositories</button></div>
 </section>
 <section class="settings-section" data-settings-tab="updates">
 <h3>Installer updates</h3><div class="hint">Choose where installer updates come from and which systemd service is restarted.</div>
@@ -471,8 +472,8 @@
 
 <input accept=".tar.gz,.tgz,application/gzip" id="instRestoreFile" onchange="doInstanceRestore(this.files[0])" style="display:none" type="file"/>
 <!-- REUSABLE APPLICATION DIALOG -->
-<div class="dialog-back" id="dialogBack" role="presentation" onclick="dialogBackdropClick(event)">
-  <div class="dialog" id="appDialog" role="dialog" aria-modal="true" aria-labelledby="dialogTitle" aria-describedby="dialogMessage">
+<dialog class="dialog-back app-confirmation" id="dialogBack" aria-labelledby="dialogTitle" aria-describedby="dialogMessage" onclick="dialogBackdropClick(event)">
+  <div class="dialog" id="appDialog">
     <div class="dialog-head">
       <div class="dialog-icon" id="dialogIcon">?</div>
       <div>
@@ -497,15 +498,15 @@
       <button class="btn btn-primary dialog-confirm" id="dialogConfirm">Confirm</button>
     </div>
   </div>
-</div>
+</dialog>
 
 <aside class="operation-drawer hidden" id="operationDrawer" aria-label="Operations"><button class="operation-head" onclick="toggleOperationDrawer()" aria-expanded="false"><span>Operations</span><span id="operationSummary">No active operations</span><b class="operation-chevron" id="operationChevron"><span class="material-symbols-outlined" aria-hidden="true">expand_more</span></b></button><div class="operation-list" id="operationList"></div></aside>
 <button class="back-to-top" id="backToTop" type="button" aria-label="Back to top" title="Back to top" onclick="scrollToTop()"><span class="material-symbols-outlined" aria-hidden="true">arrow_upward</span></button>
 <div id="toasts"></div>
 <script src="/static/api.js?v=5.9.3-registry-preview"></script>
-<script src="/static/app.js?v=ui4"></script>
+<script src="/static/app.js?v=ui5"></script>
 <script src="/static/ui.js?v=1"></script><script src="/static/navigation.js?v=ui2"></script>
-<script src="/static/dialogs.js?v=5.9.3-registry-preview"></script>
+<script src="/static/dialogs.js?v=ui5"></script>
 <script src="/static/logs.js?v=5.9.3-registry-preview"></script>
 <script src="/static/installed.js?v=ui4"></script>
 <script src="/static/remotes.js?v=5.9.3-registry-preview"></script>
@@ -514,7 +515,7 @@
 <script src="/static/enhancements.js?v=5.9.3-registry-preview-registration-fix"></script>
 <script src="/static/health.js?v=5.9.3-registry-preview"></script>
 <link rel="stylesheet" href="/static/registry-preview.css?v=2">
-<script src="/static/registry-preview.js?v=ui2"></script>
+<script src="/static/registry-preview.js?v=ui5"></script>
 <script src="/static/updates.js?v=ui2"></script>
 <link rel="stylesheet" href="/static/integration-setup.css?v=1">
 <script src="/static/integration-setup.js?v=3-p1"></script>
@@ -522,10 +523,10 @@
 <script src="/static/connectivity.js?v=1"></script>
 <link rel="stylesheet" href="/static/management.css?v=2">
 <script src="/static/management.js?v=ui4"></script>
-<script src="/static/install-wizard.js?v=ui3"></script>
+<script src="/static/install-wizard.js?v=ui5"></script>
 <link rel="stylesheet" href="/static/operations-p2.css?v=1">
-<script src="/static/operations-p2.js?v=ui4"></script>
-<link rel="stylesheet" href="/static/roadmap.css?v=ui4">
-<script src="/static/roadmap.js?v=ui4"></script>
+<script src="/static/operations-p2.js?v=ui5"></script>
+<link rel="stylesheet" href="/static/roadmap.css?v=ui5">
+<script src="/static/roadmap.js?v=ui5"></script>
 </body>
 </html>

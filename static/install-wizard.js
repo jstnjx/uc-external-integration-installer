@@ -38,7 +38,7 @@
   function showTitle(title,description=''){content.replaceChildren(el('h3',title));if(description)content.append(el('p',description,'hint'));status('');}
   function showProgress(job){
     let heading=content.querySelector('h3'),progress=content.querySelector('progress'),log=content.querySelector('pre');
-    if(!progress){showTitle('Installing integration');progress=el('progress');progress.max=100;progress.setAttribute('aria-label','Installation progress');content.append(progress);const details=InstallerUI.disclose('Installation output',content,false);log=el('pre','','p1-log');details.append(log);heading=content.querySelector('h3');}
+    if(!progress){if(!heading)showTitle('Installing integration');progress=el('progress');progress.max=100;progress.setAttribute('aria-label','Installation progress');content.append(progress);const details=InstallerUI.disclose('Installation output',content,false);log=el('pre','','p1-log');details.append(log);heading=content.querySelector('h3');}
     heading.textContent=job.phase||'Installing integration';progress.value=job.progress||0;log.textContent=(job.lines||[]).slice(-30).join('\n');log.scrollTop=log.scrollHeight;
   }
   async function begin(){
@@ -65,7 +65,7 @@
       const result=await api(config.path,options);
       if(g!==generation||!d.open)return;
       jobId=result.job_id;instanceId=result.instance_id||null;config.formData=null;config.body=null;
-      followJob(jobId,'Installing '+e('Name').textContent);lock(false);poll();
+      followJob(jobId,'Installing '+e('Name').textContent);lock(false);close.textContent=targets.length?'Close without registration':'Continue in Operations';poll();
     }catch(error){if(g===generation){lock(false);status('Installation request could not be confirmed: '+error.message+'. Check Operations before retrying.',true);setAction('Done',()=>d.close());}}
   }
   async function poll(){
@@ -96,7 +96,7 @@
       if(r.error)text.append(el('p',r.error,'p1-warning'));
       content.append(row);
     }
-    if(stage==='complete')setAction('Done',()=>d.close());else setAction('',null);
+    if(stage==='complete'){close.textContent='Close';setAction('Done',()=>d.close());}else setAction('',null);
   }
   async function registerOne(r,g){
     r.registration='Registering…';r.error='';showResults();
@@ -124,12 +124,13 @@
       if(!d.open)return;r.setup=outcome==='OK'?'Configured':outcome==='ERROR'?'Setup failed':'Not configured';showResults();
     }))status('Could not open integration setup.',true);
   }
-  close.onclick=()=>{if(!busy)d.close();};
-  d.addEventListener('cancel',event=>{event.preventDefault();if(!busy)d.close();});
+  async function requestClose(){if(busy)return;if(stage==='deploy'&&jobId&&targets.length){const confirm=await uiConfirm({title:'Continue in Operations?',message:'Installation will continue. Selected Remote registrations will need to be completed manually.',confirmText:'Continue without registration'});if(!confirm.confirmed)return;}d.close();}
+  close.onclick=requestClose;
+  d.addEventListener('cancel',event=>{event.preventDefault();requestClose();});
   d.addEventListener('close',()=>{generation++;clearTimeout(timer);const deployed=!!jobId;config=null;jobId=null;instanceId=null;stage='idle';busy=false;content.replaceChildren();if(deployed){hideAllWorkspacePanels();switchTab('installed');}});
   window.openInstallWizard=value=>{
     if(d.open)return;
-    config=value;jobId=null;instanceId=null;results=[];targets=value.remoteTargets||[];setupWanted=value.setupWanted!==false;generation++;stage='form';lock(false);e('Name').textContent=value.label;d.showModal();
+    config=value;jobId=null;instanceId=null;results=[];targets=value.remoteTargets||[];setupWanted=value.setupWanted!==false;generation++;stage='form';lock(false);close.textContent='Close';e('Name').textContent=value.label;d.showModal();
     if(value.sourcePanel){begin();return;}
     showTitle('Install archive',value.label);const form=remoteChoices(content);setAction('Install',()=>{const selection=form.read();targets=selection.remoteTargets;setupWanted=selection.setupWanted;begin();});
   };

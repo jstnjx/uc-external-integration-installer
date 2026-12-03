@@ -203,7 +203,7 @@ def main():
             expect(d).to_have_count(0)
             assert fixture.destination["kind"] == "webdav"
 
-            page.get_by_role("button", name="Private repositories", exact=True).click()
+            page.evaluate("openRepositoryCredentials()")
             d=dialog()
             d.get_by_label("GitHub repository", exact=False).fill("owner/repo")
             d.get_by_label("Fine-grained token", exact=True).fill("test-repo-token")

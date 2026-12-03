@@ -158,3 +158,28 @@ dialog::backdrop{background:rgba(0,0,0,.7);backdrop-filter:blur(3px)}
 .p1-matrix-table .p1-actions .feature-disclosure>summary{padding:7px 10px;font-size:12px}
 .p1-matrix-table .p1-actions .feature-disclosure-body{padding:7px;display:grid;gap:6px}
 .p2-editor-row .btn-danger,.p2-editor-row .btn-line{align-self:center}
+
+/* Native confirmation dialog shares the same safe top layer as feature dialogs. */
+dialog#dialogBack{width:min(520px,calc(100vw - 24px));max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);height:auto;padding:0;inset:0;margin:auto;position:fixed;background:transparent;border:0;overflow:hidden}
+dialog#dialogBack:not([open]){display:none!important}
+dialog#dialogBack[open]{display:flex;align-items:stretch;justify-content:center;backdrop-filter:none}
+dialog#dialogBack>.dialog{width:100%;margin:0;max-height:calc(100dvh - 24px)}
+.grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr))}
+.page-head{flex-wrap:wrap;min-width:0;gap:12px;padding-bottom:18px}
+.page-head>div:first-child{min-width:0;flex:1 1 270px;overflow-wrap:anywhere}
+.overview{min-width:0;max-width:100%;grid-template-columns:repeat(4,minmax(0,1fr))}
+.overview-item{min-width:0;padding:10px 12px}
+.header-more{position:relative;flex:none}
+.header-more>summary{list-style:none;cursor:pointer}
+.header-more>summary::-webkit-details-marker{display:none}
+.header-more-menu{position:absolute;z-index:90;right:0;top:calc(100% + 6px);width:min(220px,calc(100vw - 24px));background:var(--card);border:1px solid var(--line);border-radius:var(--r-md);box-shadow:0 12px 30px #0008;padding:6px;display:grid;gap:4px}
+.header-more-menu .btn{width:100%;justify-content:flex-start;text-align:left}
+.header-more:not([open]) .header-more-menu{display:none}
+.settings-grid,.settings-section,.secret-field,.secret-field input,.settings-actions,.settings-save-dock{min-width:0;max-width:100%}
+.settings-actions,.settings-save-dock{flex-wrap:wrap}
+.secret-field{flex-wrap:wrap}
+.secret-field input{flex:1 1 120px}
+#healthContent,.health-grid,.health-card,.health-card-body,.health-row,.health-kv,.health-value{min-width:0;max-width:100%;overflow-wrap:anywhere}
+#healthContent .health-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+#metrics .p2-chart svg{height:auto;min-width:0}
+@media(max-width:760px){.overview{width:100%;grid-template-columns:repeat(2,minmax(0,1fr))}.overview-item{min-width:0}.header-more .nav-action{display:grid;place-items:center}.header-more-menu{right:auto;left:0;position:fixed;top:auto;margin-top:8px;left:auto;right:12px}.page-head>div:first-child{flex-basis:100%}#healthContent .health-grid{grid-template-columns:minmax(0,1fr)}.workspace-view>header h2{font-size:20px}.integration-row .details{padding:10px}.p2-editor-row{gap:6px}.dialog-foot{justify-content:flex-end}}
