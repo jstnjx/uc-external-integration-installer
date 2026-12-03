@@ -13,7 +13,15 @@ let cfgIntegration = null;  // parent integration id (for version lookups)
 let installedTimer = null;
 let logTarget = null;
 
-function token() { return localStorage.getItem('uc_token') || ''; }
+function token() { return sessionStorage.getItem('uc_session') || localStorage.getItem('uc_token') || ''; }
+async function establishSession(master) {
+  const response = await fetch('/api/session', {method:'POST', headers: master ? {'Authorization':'Bearer '+master} : {}});
+  if (!response.ok) throw new Error('Authentication failed');
+  const data = await response.json();
+  localStorage.removeItem('uc_token');
+  if (data.token) sessionStorage.setItem('uc_session', data.token); else sessionStorage.removeItem('uc_session');
+  return data;
+}
 function headers(extra) {
   const h = Object.assign({ 'Content-Type': 'application/json' }, extra || {});
   if (token()) h['Authorization'] = 'Bearer ' + token();
@@ -117,12 +125,15 @@ async function uiPrompt(options) {
   return result.confirmed ? result.value : null;
 }
 
-function saveToken() {
+async function saveToken() {
   const v = $('tokenInput').value.trim();
   if (!v) return;
-  localStorage.setItem('uc_token', v);
-  $('lockbar').classList.remove('show');
-  init();
+  try {
+    await establishSession(v);
+    $('tokenInput').value = '';
+    $('lockbar').classList.remove('show');
+    init();
+  } catch (e) { toast(e.message, 'error'); }
 }
 
 // ---- health / status ----
@@ -1295,7 +1306,9 @@ async function loadMainSettings() {
     $('settingsService').value = s.update_service || '';
     $('settingsProbe').checked = s.health_probe !== false;
     if ($('settingsDevBuilds')) $('settingsDevBuilds').checked = s.dev_builds === true;
-    $('settingsToken').value = s.token || '';
+    $('settingsToken').value = '';
+    $('settingsToken').placeholder = s.token_configured ? 'Configured — enter replacement only' : 'Set an access token';
+    $('settingsTokenClear').checked = false;
     for (const [id, configured] of [['settingsGithubToken', s.github_token_configured], ['settingsRegistryKey', s.registry_api_key_configured]]) {
       $(id).value = ''; $(id).placeholder = configured ? 'Saved — enter to replace' : 'Not configured';
       $(id+'Clear').checked = false;
@@ -1316,14 +1329,15 @@ async function saveMainSettings(options = {}) {
   body.update_service = $('settingsService').value.trim();
   body.health_probe = $('settingsProbe').checked;
   body.dev_builds = $('settingsDevBuilds')?.checked === true;
-  body.token = $('settingsToken').value.trim();
+  if ($('settingsTokenClear').checked) body.token = '';
+  else if ($('settingsToken').value.trim()) body.token = $('settingsToken').value.trim();
   for (const [id, key] of [['settingsGithubToken','github_token'],['settingsRegistryKey','registry_api_key']]) {
     if ($(id+'Clear').checked) body[key] = '';
     else if ($(id).value.trim()) body[key] = $(id).value.trim();
   }
   try {
     await api('/api/setup', { method:'POST', body:JSON.stringify(body) });
-    if (body.token) localStorage.setItem('uc_token', body.token); else localStorage.removeItem('uc_token');
+    if ('token' in body) { await establishSession(body.token); if (typeof startRoadmapStream === 'function') startRoadmapStream(); }
     if (!options.silent) toast('Settings saved', 'ok');
     await loadHealth();
     await loadMainSettings();
@@ -1641,7 +1655,7 @@ async function openSetup() {
     $('setupRepo').value = s.update_repo || '';
     $('setupService').value = s.update_service || '';
     $('setupProbe').checked = s.health_probe !== false;
-    $('setupToken').value = s.token || '';
+    $('setupToken').value = '';
     $('setupWebhook').value = s.webhook || '';
 
     $('setupEvents').innerHTML = (s.categories || [])
@@ -1710,7 +1724,7 @@ async function finishSetup() {
   body.update_service = $('setupService').value.trim();
   body.health_probe = $('setupProbe').checked;
   const tok = $('setupToken').value.trim();
-  body.token = tok;
+  if (tok || !token()) body.token = tok;
   body.webhook = $('setupWebhook').value.trim();
   const events = {};
   $('setupEvents').querySelectorAll('input[type=checkbox]').forEach(cb => { events[cb.dataset.cat] = cb.checked; });
@@ -1718,13 +1732,17 @@ async function finishSetup() {
   try {
     await api('/api/setup', { method: 'POST', body: JSON.stringify(body) });
     // remember the token we just set so the reload isn't locked out
-    if (tok) localStorage.setItem('uc_token', tok); else localStorage.removeItem('uc_token');
+    if ('token' in body) await establishSession(tok);
     hideWorkspacePanel('setupBack');
     location.reload();
   } catch (e) { toast('Could not save setup: ' + e.message, 'bad'); }
 }
 async function init() {
   const h = await loadHealth();
+  if (h.token_required && localStorage.getItem('uc_token')) {
+    try { await establishSession(localStorage.getItem('uc_token')); }
+    catch (_) { localStorage.removeItem('uc_token'); $('lockbar').classList.add('show'); return; }
+  }
   if (h.token_required && !token()) return;   // wait for unlock
   if (h.setup_complete === false) { openSetup(); return; }  // first-run wizard
   await refreshInstalledData(true);

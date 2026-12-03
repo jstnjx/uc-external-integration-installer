@@ -68,6 +68,7 @@ from installer_services.management import matrix, validate_web_ui, discover_web_
 from installer_services.batch import Batch
 from installer_services.monitoring import History, DEFAULT_POLICY, normalize_policy
 from installer_services.operations_store import OperationsStore
+from installer_services.vault import read as vault_read, write as vault_write, VaultError, Sessions
 from installer_services.remaining import build_profile, update_controls, apply_exclusions, presentation, scrub, support_zip
 from installer_services.advanced import (normalize_runtime, docker_options, managed_mounts, config_files,
     read_config, write_config, validate_text, tree_size, inspection, instance_name)
@@ -237,13 +238,15 @@ def load_alert_settings() -> dict[str, Any]:
     data: dict[str, Any] = {"webhook": "", "events": dict(DEFAULT_ALERT_EVENTS)}
     try:
         if ALERTS_FILE.exists():
-            saved = json.loads(ALERTS_FILE.read_text())
+            saved = vault_read(ALERTS_FILE)
             if isinstance(saved.get("webhook"), str):
                 data["webhook"] = saved["webhook"].strip()
             ev = saved.get("events") or {}
             for c in NOTIFY_CATEGORIES:
                 if c in ev:
                     data["events"][c] = bool(ev[c])
+    except VaultError:
+        raise
     except Exception:  # noqa: BLE001
         pass
     if not data["webhook"] and ALERT_WEBHOOK:
@@ -259,7 +262,7 @@ def save_alert_settings(webhook: str, events: dict[str, Any]) -> dict[str, Any]:
         "events": {c: bool(events.get(c, False)) for c in NOTIFY_CATEGORIES},
     }
     with _alerts_lock:
-        ALERTS_FILE.write_text(json.dumps(clean, indent=2))
+        vault_write(ALERTS_FILE, clean)
     _alerts_cache = clean
     return clean
 
@@ -393,7 +396,7 @@ def load_settings() -> dict[str, Any]:
     data = _settings_defaults()
     try:
         if SETTINGS_FILE.exists():
-            saved = json.loads(SETTINGS_FILE.read_text())
+            saved = vault_read(SETTINGS_FILE)
             for k in _STR_SETTINGS:
                 if isinstance(saved.get(k), str) and saved.get(k) != "":
                     data[k] = saved[k]
@@ -412,6 +415,8 @@ def load_settings() -> dict[str, Any]:
             if "token" in saved and isinstance(saved["token"], str):
                 data["token"] = saved["token"]
             data["setup_complete"] = bool(saved.get("setup_complete", False))
+    except VaultError:
+        raise
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -442,12 +447,7 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
         cur["port_start"] = PORT_START
     cur["setup_complete"] = bool(cur.get("setup_complete", False))
     with _settings_lock:
-        tmp = SETTINGS_FILE.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(cur, f, indent=2)
-        tmp.chmod(0o600)
-        tmp.replace(SETTINGS_FILE)
+        vault_write(SETTINGS_FILE, cur)
     _settings_cache = cur
     _request_snapshots("registry", "updates", "health", "self_update", "builds", "overview", "diagnostics")
     return cur
@@ -532,7 +532,9 @@ _remotes_lock = threading.Lock()
 def load_remotes() -> dict[str, Any]:
     if REMOTES_FILE.exists():
         try:
-            return json.loads(REMOTES_FILE.read_text())
+            return vault_read(REMOTES_FILE)
+        except VaultError:
+            raise
         except Exception:
             pass
     return {"remotes": {}, "active": None}
@@ -547,13 +549,7 @@ def _get_remote_or_404(rid: str) -> dict[str, Any]:
 
 
 def save_remotes(data: dict[str, Any]) -> None:
-    tmp = REMOTES_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.replace(REMOTES_FILE)
-    try:
-        os.chmod(REMOTES_FILE, 0o600)  # credentials live here
-    except OSError:
-        pass
+    vault_write(REMOTES_FILE, data)
     _request_snapshots("remotes", "overview", "diagnostics")
 
 
@@ -2686,6 +2682,8 @@ class SettingsImportBody(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+_sessions = Sessions()
+
 def require_token(authorization: str | None = Header(default=None),
                   token: str | None = Query(default=None)) -> None:
     tok = token_val()
@@ -2695,7 +2693,7 @@ def require_token(authorization: str | None = Header(default=None),
     if authorization and authorization.lower().startswith("bearer "):
         supplied = authorization[7:].strip()
     supplied = supplied or token
-    if not supplied or not secrets.compare_digest(supplied.encode(), tok.encode()):
+    if not _sessions.valid(supplied, tok):
         raise HTTPException(status_code=401, detail="Invalid or missing token")
 
 
@@ -4750,7 +4748,7 @@ _backup_tickets_lock = threading.Lock()
 
 def _backup_schedule():
     try:
-        return json.loads(BACKUP_SCHEDULE_FILE.read_text())
+        return vault_read(BACKUP_SCHEDULE_FILE)
     except FileNotFoundError:
         return schedule_settings({})
 
@@ -4759,12 +4757,13 @@ def _backup_metadata(records):
     return {"settings.json": load_settings(), "remotes.json": load_remotes(),
             "alerts.json": load_alert_settings(), "repository-credentials.json": REPO_CREDENTIALS.load(),
             "backup-destination.json": _backup_destination(),
+            "build-profiles.json": _build_profiles(),
             "recovery-policies.json": HISTORY.export_policies(records)}
 
 
 def _backup_destination():
     try:
-        return json.loads(BACKUP_DESTINATION_FILE.read_text())
+        return vault_read(BACKUP_DESTINATION_FILE)
     except FileNotFoundError:
         return {"kind": "none"}
 
@@ -4779,7 +4778,7 @@ def _backup_job(job, password, scheduled):
             schedule = _backup_schedule()
             if scheduled:
                 schedule.update({"last_success": time.time(), "last_error": ""})
-                atomic_json(BACKUP_SCHEDULE_FILE, schedule)
+                vault_write(BACKUP_SCHEDULE_FILE, schedule)
             if schedule.get("enabled"):
                 prune_backups(BACKUP_DIR, schedule["retain"])
         destination = _backup_destination()
@@ -4794,7 +4793,7 @@ def _backup_job(job, password, scheduled):
                     with _backup_schedule_lock:
                         schedule = _backup_schedule()
                         schedule["last_error"] = message
-                        atomic_json(BACKUP_SCHEDULE_FILE, schedule)
+                        vault_write(BACKUP_SCHEDULE_FILE, schedule)
                 record_event("error", None, "Backup destination copy failed; local archive retained")
                 job.finish("error", message)
                 return
@@ -4805,7 +4804,7 @@ def _backup_job(job, password, scheduled):
             with _backup_schedule_lock:
                 schedule = _backup_schedule()
                 schedule["last_error"] = f"Backup failed ({type(exc).__name__})"
-                atomic_json(BACKUP_SCHEDULE_FILE, schedule)
+                vault_write(BACKUP_SCHEDULE_FILE, schedule)
         record_event("error", None, f"Encrypted backup failed ({type(exc).__name__})")
         job.finish("error", f"Backup failed: {type(exc).__name__}; check available disk and Docker state")
 
@@ -4821,7 +4820,7 @@ def _queue_backup(password, scheduled=False):
         with _backup_schedule_lock:
             schedule = _backup_schedule()
             schedule["last_attempt"] = time.time()
-            atomic_json(BACKUP_SCHEDULE_FILE, schedule)
+            vault_write(BACKUP_SCHEDULE_FILE, schedule)
     threading.Thread(target=_backup_job, args=(job, password, scheduled), daemon=True).start()
     return {"job_id": job.id}
 
@@ -4856,7 +4855,7 @@ def api_backup_schedule(body: BackupScheduleBody):
             schedule = schedule_settings(body.model_dump(), _backup_schedule())
         except ValueError as exc:
             raise HTTPException(400, str(exc))
-        atomic_json(BACKUP_SCHEDULE_FILE, schedule)
+        vault_write(BACKUP_SCHEDULE_FILE, schedule)
     return public_schedule(schedule)
 
 
@@ -5104,7 +5103,7 @@ def api_save_backup_destination(body: DestinationBody):
                 raise ValueError("Choose a destination outside the installer data directory")
     except (ValueError, OSError) as exc:
         raise HTTPException(400, str(exc))
-    atomic_json(BACKUP_DESTINATION_FILE, settings)
+    vault_write(BACKUP_DESTINATION_FILE, settings)
     return public_destination(settings)
 
 
@@ -5750,6 +5749,10 @@ async def api_dashboard_stream(request: Request):
         old={}
         while not await request.is_disconnected():
             try:
+                require_token(request.headers.get("authorization"), request.query_params.get("token"))
+            except HTTPException:
+                break
+            try:
                 # Read cached dashboard data and persisted job progress, never
                 # query a Remote or Docker from a browser event stream.
                 data=await asyncio.to_thread(api_dashboard)
@@ -5768,6 +5771,17 @@ async def api_dashboard_stream(request: Request):
             await asyncio.sleep(2)
     return StreamingResponse(stream(),media_type="text/event-stream",
         headers={"Cache-Control":"no-store","X-Accel-Buffering":"no"})
+
+
+@app.post("/api/session", dependencies=[Depends(require_token)])
+def api_session_create():
+    return _sessions.issue(token_val())
+
+
+@app.delete("/api/session", dependencies=[Depends(require_token)])
+def api_session_end(authorization: str | None = Header(default=None)):
+    _sessions.revoke(authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else None)
+    return {"ok": True}
 
 
 @app.middleware("http")
@@ -6400,7 +6414,8 @@ def api_get_setup() -> dict[str, Any]:
         "update_service": s["update_service"],
         "health_probe": s["health_probe"],
         "dev_builds": bool(s.get("dev_builds", False)),
-        "token": s.get("token", ""),
+        "token": "",
+        "token_configured": bool(token_val()),
         "webhook": a["webhook"],
         "events": a["events"],
         "categories": NOTIFY_CATEGORIES,

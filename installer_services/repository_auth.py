@@ -28,10 +28,11 @@ class RepositoryCredentials:
     def load(self):
         if not self.path.exists():
             return {}
-        return json.loads(self.path.read_text())
+        from .vault import read
+        return read(self.path)
 
     def save(self, repo, token):
-        from .deployment import atomic_json
+        from .vault import write
         data = self.load()
         if token:
             if len(token) > 4096 or any(ord(c) < 33 for c in token):
@@ -39,7 +40,7 @@ class RepositoryCredentials:
             data[repo] = token
         else:
             data.pop(repo, None)
-        atomic_json(self.path, data)
+        write(self.path, data)
 
     def for_repo(self, url):
         key = repo_key(url)

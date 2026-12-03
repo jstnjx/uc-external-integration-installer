@@ -39,17 +39,8 @@ class OperationsStore:
             db.close()
 
     def cipher(self):
-        path = self.root / "operation-queue.key"
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(Fernet.generate_key())
-                stream.flush()
-                os.fsync(stream.fileno())
-        return Fernet(path.read_bytes())
+        from .vault import cipher
+        return cipher(self.root / "operation-queue.key")
 
     def save_job(self, data, recipe=None):
         with self.connect() as db:

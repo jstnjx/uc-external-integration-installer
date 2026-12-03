@@ -27,7 +27,7 @@ HEADER_SIZE = len(MAGIC) + 16 + 12
 TAG_SIZE = 16
 FILENAME = re.compile(r"uc-disaster-\d{8}T\d{6}Z-[a-f0-9]{8}\.ucbackup\Z")
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}\Z")
-FILES = {"state.json", "settings.json", "remotes.json", "alerts.json", "repository-credentials.json", "recovery-policies.json", "backup-destination.json"}
+FILES = {"state.json", "settings.json", "remotes.json", "alerts.json", "repository-credentials.json", "recovery-policies.json", "backup-destination.json", "build-profiles.json"}
 TREES = {"config", "integration-data", "apps"}
 
 
