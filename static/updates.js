@@ -23,7 +23,7 @@
     finally { refreshing = false; renderUpdates(); }
   };
   async function installUpdate(id, tag) {
-    if (isBusy(id) || refreshing || updatesRequest || updatesError || refreshError || REGISTRY.stale) return;
+    if (isBusy(id) || refreshing || updatesRequest || updatesError || refreshError || REGISTRY.stale || UPDATES[id]?.blocked) return;
     const it = INSTALLED.find(x => x.id === id);
     if (!it || UPDATES[id]?.latest_version !== tag || !UPDATES[id]?.update_available) return;
     submitting.add(id); renderUpdates();
@@ -59,8 +59,8 @@
     status.textContent = checking ? 'Checking for integration updates…' : (warning ? warning+' · '+checked : checked+(unknown?' · '+unknown+' instance'+(unknown===1?'':'s')+' without release information':''));
     status.classList.toggle('warn', !!warning);
     refresh.disabled = checking;
-    const next = JSON.stringify([checking,warning,!!updatesCheckedAt,INSTALLED.length,unknown,[...excluded],available.map(it=>[it.id,it.label,it.name,it.version,it.status,UPDATES[it.id].latest_version,UPDATES[it.id].published_at,policyLabel(it),isBusy(it.id)])]);
-    if(typeof renderBatchToolbar==='function')renderBatchToolbar(available.filter(it=>!isBusy(it.id)),excluded,checking||!!warning);
+    const next = JSON.stringify([checking,warning,!!updatesCheckedAt,INSTALLED.length,unknown,[...excluded],available.map(it=>[it.id,it.label,it.name,it.version,it.status,UPDATES[it.id].latest_version,UPDATES[it.id].published_at,UPDATES[it.id].blocked_reason,policyLabel(it),isBusy(it.id)])]);
+    if(typeof renderBatchToolbar==='function')renderBatchToolbar(available.filter(it=>!isBusy(it.id)&&!UPDATES[it.id]?.blocked),excluded,checking||!!warning);
     if (next === signature) return;
     signature=next; box.replaceChildren();
     if (!available.length) {
@@ -82,11 +82,13 @@
       const actions=row.querySelector('.integration-row-actions');
       const button=(label,fn,primary=false,disabled=false)=>{const b=document.createElement('button');b.className='btn '+(primary?'btn-primary':'btn-line')+' btn-sm';b.textContent=label;b.disabled=disabled;b.onclick=fn;actions.appendChild(b);};
       const busy=isBusy(it.id);
-      const select=document.createElement('label');select.className='p1-batch-select';const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.checked=!excluded.has(it.id);checkbox.disabled=busy;checkbox.setAttribute('aria-label','Select '+(it.label||it.id)+' for batch update');checkbox.onchange=()=>{checkbox.checked?excluded.delete(it.id):excluded.add(it.id);renderUpdates();};select.append(checkbox,document.createTextNode(' Select'));actions.prepend(select);
-      button('Release notes',()=>openReleaseNotes(it.id,update.latest_version),false,false);
+      const select=document.createElement('label');select.className='p1-batch-select';const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.checked=!excluded.has(it.id);checkbox.disabled=busy||!!update.blocked;checkbox.setAttribute('aria-label','Select '+(it.label||it.id)+' for batch update');checkbox.onchange=()=>{checkbox.checked?excluded.delete(it.id):excluded.add(it.id);renderUpdates();};select.append(checkbox,document.createTextNode(' Select'));actions.prepend(select);
+      if(!update.channel||update.channel==='release')button('Release notes',()=>openReleaseNotes(it.id,update.latest_version),false,false);
+      button('Update controls',()=>openUpdateControls(it.id),false,busy);
+      if(update.blocked){const note=document.createElement('span');note.className='hint';note.textContent=update.blocked_reason;actions.append(note);}
       button('Update settings',()=>openUpdatePolicy(it.id),false,busy);
       button('Change version',()=>openVersion(it.id),false,busy);
-      button(busy?'Updating…':'Update',()=>installUpdate(it.id,update.latest_version),true,busy||checking||!!warning);
+      button(busy?'Updating…':'Update',()=>installUpdate(it.id,update.latest_version),true,busy||checking||!!warning||!!update.blocked);
       box.appendChild(row);
     }
   };

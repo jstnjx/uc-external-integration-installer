@@ -38,6 +38,7 @@ class NativeSetupTests(unittest.TestCase):
             "build_driver_payload": Mock(return_value={"driver_url": self.driver["driver_url"]}),
             "_driver_is_ours": Mock(return_value=True),
             "_request_snapshots": self.snapshots,
+            "_setup_leases": {},
         })
         p.start()
         self.addCleanup(p.stop)

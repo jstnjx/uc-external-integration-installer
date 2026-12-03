@@ -130,6 +130,8 @@ class Fixture:
             response = self.batch
         elif path.endswith("/versions"):
             response = {"versions": [{"tag": "v1.0", "prerelease": False}, {"tag": "v2.0-beta", "prerelease": True}]}
+        elif path == "/api/install/preflight":
+            response = {"ok": True, "checks": [{"key":"docker","status":"ok","message":"Docker available"}], "port":8001}
         elif path == "/api/integrations/new/install":
             self.installed.append({**example, "id": "new", "instance_id": "new", "integration_id": "new",
                                    "driver_id": "new", "name": "New Driver", "label": "New Driver", "port": 8001})

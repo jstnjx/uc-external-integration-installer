@@ -1456,6 +1456,7 @@ function switchTab(t) {
   if (t === 'installed') refreshInstalledData(false);
   if (t === 'browse') renderBrowse();
   if (t === 'matrix' && typeof loadRegistrationMatrix === 'function') loadRegistrationMatrix();
+  if(t==='matrix'&&typeof loadUnmatchedRegistrations==='function')loadUnmatchedRegistrations();
   if (t === 'entities' && typeof renderEntityExplorer === 'function') renderEntityExplorer();
   if (t === 'metrics' && typeof loadMetrics === 'function') loadMetrics();
   if (t === 'backups' && typeof loadPortableBackups === 'function') loadPortableBackups();
@@ -1727,9 +1728,10 @@ async function init() {
   if (h.token_required && !token()) return;   // wait for unlock
   if (h.setup_complete === false) { openSetup(); return; }  // first-run wizard
   await refreshInstalledData(true);
+  if(typeof startRoadmapStream==='function')startRoadmapStream();
   if (installedTimer) clearInterval(installedTimer);
   installedTimer = setInterval(() => {
-    if (!document.querySelector('.workspace-panel.show') && !document.querySelector('.menu.show')) {
+    if (!window.roadmapStreamConnected && !document.querySelector('.workspace-panel.show') && !document.querySelector('.menu.show')) {
       refreshInstalledData(false);
       // Every read returns the backend's latest independently refreshed data.
     }
@@ -1746,7 +1748,7 @@ let LOG_PENDING = [];
 let FORM_BASELINES = new Map();
 
 function saveInstalledView() {
-  const ids=['installedSearch','statusFilter','healthFilter','registrationFilter','updateFilter','installedSort'];
+  const ids=['installedSearch','statusFilter','healthFilter','registrationFilter','updateFilter','installedSort','instanceGroupFilter','instanceTagFilter'];
   const data={}; ids.forEach(id=>{if($(id)) data[id]=$(id).value;});
   localStorage.setItem('uc_installed_view',JSON.stringify(data));
 }
@@ -1767,7 +1769,10 @@ function filteredInstalled(){
   const q=($('installedSearch')?.value||'').trim().toLowerCase(), sf=$('statusFilter')?.value||'', hf=$('healthFilter')?.value||'', rf=$('registrationFilter')?.value||'', uf=$('updateFilter')?.value||'', sort=$('installedSort')?.value||'name';
   let out=INSTALLED.filter(it=>{
     const st=STATS[it.id]||{}, regs=REGS[it.id]||[], upd=UPDATES[it.id]||{};
-    const hay=[it.label,it.name,it.id,it.source,it.driver_id,it.repository,it.port].join(' ').toLowerCase();
+    const present=it.presentation||{}, group=$('instanceGroupFilter')?.value||'', tag=$('instanceTagFilter')?.value||'';
+    if(group&&present.group!==group)return false;
+    if(tag&&!(present.tags||[]).includes(tag))return false;
+    const hay=[it.label,it.name,it.id,it.source,it.driver_id,it.repository,it.port,present.group,...(present.tags||[])].join(' ').toLowerCase();
     if(q&&!hay.includes(q))return false;
     if(sf==='running'&&it.status!=='running')return false;
     if(sf==='stopped'&&['running','restarting'].includes(it.status))return false;

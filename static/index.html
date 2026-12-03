@@ -60,6 +60,7 @@
 </div>
 </section>
 <div class="workspace-nav">
+<div class="roadmap-nav-tools"><button class="btn btn-line" onclick="openCommandPalette()">Search and commands <kbd>Ctrl / ⌘ K</kbd></button><button class="btn btn-line" onclick="openSupportBundle()">Support bundle</button><span class="hint" id="liveConnectionStatus" role="status">Connecting…</span></div>
 <div class="tabs">
 <button class="tab active" id="tabInstalledBtn" onclick="switchTab('installed')">Installed
         <span class="count" id="installedCount"></span></button>
@@ -107,6 +108,7 @@
 <select class="filter" id="installedSort" onchange="renderInstalled();saveInstalledView()"><option value="name">Sort: Name</option><option value="status">Sort: Status</option><option value="cpu">Sort: CPU</option><option value="memory">Sort: Memory</option><option value="uptime">Sort: Uptime</option><option value="port">Sort: Port</option><option value="updated">Sort: Last updated</option></select>
 </div>
 <div class="bulk-bar" id="bulkBar"><button class="btn btn-line btn-sm" id="selectVisibleBtn" onclick="toggleVisibleInstalledSelection()">Select visible</button><span id="bulkCount">0 selected</span><div class="spacer"></div><button class="btn btn-line btn-sm" onclick="bulkLifecycle('start')">Start</button><button class="btn btn-line btn-sm" onclick="bulkLifecycle('stop')">Stop</button><button class="btn btn-line btn-sm" onclick="bulkLifecycle('restart')">Restart</button><button class="btn btn-line btn-sm" onclick="bulkRegister()">Register</button><button class="btn btn-line btn-sm" onclick="bulkAutoUpdate(true)">Enable auto-update</button><button class="btn btn-line btn-sm" onclick="bulkAutoUpdate(false)">Disable auto-update</button><button class="btn btn-danger btn-sm" onclick="bulkRemove()">Remove</button></div>
+<div class="control-bar roadmap-installed-tools"><select class="filter" id="instanceGroupFilter" aria-label="Instance group" onchange="renderInstalled();saveInstalledView()"><option value="">All groups</option></select><select class="filter" id="instanceTagFilter" aria-label="Instance tag" onchange="renderInstalled();saveInstalledView()"><option value="">All tags</option></select><button class="btn btn-line btn-sm" onclick="openListPreferences()">Display options</button><select class="filter" id="filterPresets" aria-label="Saved filters" onchange="applyFilterPreset(this.value)"><option value="">Saved filters</option></select><button class="btn btn-line btn-sm" onclick="saveFilterPreset()">Save filter</button><button class="btn btn-line btn-sm" onclick="deleteFilterPreset()">Delete preset</button></div>
 <div class="rows" id="installedRows"></div>
 <dialog id="instanceDetailsDialog" class="instance-details-dialog" aria-labelledby="instanceDetailsTitle"><div class="instance-details-head"><div><h2 id="instanceDetailsTitle" class="integration-row-title"></h2><p id="instanceDetailsSubtitle" class="integration-row-sub"></p></div><button class="btn btn-line" onclick="document.getElementById('instanceDetailsDialog').close()" aria-label="Close details">Close</button></div><div id="instanceDetailsBody" class="details"></div></dialog>
 </section>
@@ -123,7 +125,7 @@
 <section id="matrix" style="display:none">
 <div class="section-head"><div><h3>Registration matrix</h3><p>Manage registration, setup and connectivity on each Remote.</p></div><div class="section-actions"><button class="btn btn-line" onclick="openRemotes()">Manage Remotes</button><button class="btn btn-line" id="matrixRefreshBtn" onclick="loadRegistrationMatrix(true)">Refresh</button></div></div>
 <div class="control-bar"><div class="search"><input id="matrixSearch" placeholder="Search integrations…" oninput="renderRegistrationMatrix()"/></div><select id="matrixFilter" class="filter" onchange="renderRegistrationMatrix()"><option value="">All statuses</option><option value="attention">Needs attention</option><option value="connected">Connected</option><option value="unregistered">Unregistered</option></select></div>
-<p class="hint" id="matrixStatus" role="status"></p><div id="matrixRows" class="p1-matrix"></div>
+<p class="hint" id="matrixStatus" role="status"></p><div id="matrixRows" class="p1-matrix"></div><div class="section-head"><div><h3>Unmatched external registrations</h3><p>Drivers not matched to an installed instance may be hosted elsewhere.</p></div><button class="btn btn-line" onclick="loadUnmatchedRegistrations()">Refresh review</button></div><div id="unmatchedRegistrations" class="rows"></div>
 </section>
 <section id="entities" style="display:none">
 <div class="section-head"><div><h3>Entity explorer</h3><p>Inspect configured and available entities and test supported commands.</p></div><button class="btn btn-line" onclick="loadExplorerEntities()">Refresh entities</button></div>
@@ -501,11 +503,11 @@
 <button class="back-to-top" id="backToTop" type="button" aria-label="Back to top" title="Back to top" onclick="scrollToTop()"><span class="material-symbols-outlined" aria-hidden="true">arrow_upward</span></button>
 <div id="toasts"></div>
 <script src="/static/api.js?v=5.9.3-registry-preview"></script>
-<script src="/static/app.js?v=5.9.8-p2"></script>
+<script src="/static/app.js?v=6-roadmap"></script>
 <script src="/static/navigation.js?v=5.9.4-registry-preview-registration-fix"></script>
 <script src="/static/dialogs.js?v=5.9.3-registry-preview"></script>
 <script src="/static/logs.js?v=5.9.3-registry-preview"></script>
-<script src="/static/installed.js?v=5.9.8-p2"></script>
+<script src="/static/installed.js?v=6-roadmap"></script>
 <script src="/static/remotes.js?v=5.9.3-registry-preview"></script>
 <script src="/static/settings.js?v=5.9.3-registry-preview"></script>
 <script src="/static/operations.js?v=5.9.3-registry-preview"></script>
@@ -513,15 +515,17 @@
 <script src="/static/health.js?v=5.9.3-registry-preview"></script>
 <link rel="stylesheet" href="/static/registry-preview.css?v=2">
 <script src="/static/registry-preview.js?v=2"></script>
-<script src="/static/updates.js?v=3-p1"></script>
+<script src="/static/updates.js?v=4-roadmap"></script>
 <link rel="stylesheet" href="/static/integration-setup.css?v=1">
 <script src="/static/integration-setup.js?v=3-p1"></script>
 <link rel="stylesheet" href="/static/connectivity.css?v=1">
 <script src="/static/connectivity.js?v=1"></script>
 <link rel="stylesheet" href="/static/management.css?v=2">
 <script src="/static/management.js?v=3"></script>
-<script src="/static/install-wizard.js?v=1"></script>
+<script src="/static/install-wizard.js?v=2-roadmap"></script>
 <link rel="stylesheet" href="/static/operations-p2.css?v=1">
 <script src="/static/operations-p2.js?v=4"></script>
+<link rel="stylesheet" href="/static/roadmap.css?v=1">
+<script src="/static/roadmap.js?v=1"></script>
 </body>
 </html>

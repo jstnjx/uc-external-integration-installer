@@ -20,7 +20,8 @@
     renderStep(0);
     content.appendChild(element('h3','Review installation'));
     info('Version: '+(config.version||'latest')+' · Port: '+(config.port||'Automatic')+' · Environment variables: '+(config.envCount||0));
-    info('Default version and container settings are valid; return to the previous screen to change them.');
+    info('Compatibility checks inspect the current host and selected source. Unverified dependencies and driver-specific compatibility remain subject to the actual build.');
+    const compatibility=element('div',null,'roadmap-preflight');content.append(compatibility);
     const remotes=REMOTES.remotes||[];
     content.appendChild(element('h3','Register on Remotes (optional)'));
     const controls=[];
@@ -31,6 +32,16 @@
     if(!remotes.length)info('No Remotes configured. You can install now and register later.');
     const setting=element('label',null,'p1-choice'), setup=element('input');setup.type='checkbox';setup.checked=true;setting.append(setup,element('span','Offer native integration setup after registration'));content.appendChild(setting);
     buttons('Install',()=>{targets=controls.filter(x=>x.checked).map(x=>x.value);setupWanted=setup.checked;start();});
+    const checkGeneration=generation;
+    next.disabled=true;compatibility.append(element('p','Checking installation compatibility…','hint'));
+    const match=config.path.match(/^\/api\/integrations\/([^/]+)\/(install|add-instance)$/);
+    const body={integration_id:match?decodeURIComponent(match[1]):config.body?.integration_id||null,repository:config.body?.repository||null,version:config.version==='Archive version'?'latest':config.version||'latest',port:config.port||null,additional:match?.[2]==='add-instance'||!!config.body?.repository,archive_bytes:config.formData?.get('file')?.size??null};
+    api('/api/install/preflight',{method:'POST',body:JSON.stringify(body),timeout:90000}).then(result=>{
+      if(checkGeneration!==generation||!dialog.open||step!==0)return;compatibility.replaceChildren();
+      for(const check of result.checks||[])compatibility.append(element('p',check.status.toUpperCase()+' · '+check.message,check.status==='error'?'p1-warning':'hint'));
+      next.disabled=!result.ok;
+      if(!result.ok)status('Resolve blocking compatibility checks before installing.');
+    }).catch(error=>{if(checkGeneration===generation&&dialog.open){compatibility.replaceChildren(element('p','Compatibility check unavailable: '+error.message,'p1-warning'));status('Return to review and retry.');}});
   }
   async function start(){
     if(busy||jobId)return;lock(true);renderStep(1);info('Creating the container using your selected version and runtime settings. Existing deployments are protected by transactional rollback.');buttons('',null);status('Submitting installation…');
