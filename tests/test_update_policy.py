@@ -7,13 +7,20 @@ from pathlib import Path
 from typing import Any
 
 SOURCE = Path(__file__).resolve().parents[1] / "uc_installer.py"
-NAMES = {"_vkey", "version_gt", "update_policy", "update_due", "compute_update", "registry_versions"}
+NAMES = {"_vkey", "version_gt", "update_policy", "update_due", "compute_update", "registry_versions", "version_selection"}
 tree = ast.parse(SOURCE.read_text())
 ns = {"re": re, "datetime": datetime, "timezone": timezone, "Any": Any}
 exec(compile(ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in NAMES], type_ignores=[]), str(SOURCE), "exec"), ns)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_version_selection_distinguishes_resolved_release(self):
+        mode = ns["version_selection"]
+        self.assertEqual(mode({"version": "v1.2.0", "version_selection": "latest"}), "latest")
+        self.assertEqual(mode({"version": "v1.2.0", "version_selection": "pinned"}), "pinned")
+        self.assertEqual(mode({"version": "v1.2.0"}), "unknown")
+        self.assertEqual(mode({"version": "latest"}), "latest")
+
     def test_release_order(self):
         gt = ns["version_gt"]
         self.assertTrue(gt("v1.2.0", "1.2.0-rc.3"))
