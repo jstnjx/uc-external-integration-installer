@@ -32,6 +32,8 @@ import subprocess
 import sys
 import tarfile
 import threading
+import tempfile
+import secrets
 import time
 import urllib.parse
 import uuid
@@ -40,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -4142,6 +4144,713 @@ def api_stop_update_batch(batch_id: str):
     return batch.view()
 
 
+# ---- P2 advanced runtime, monitoring and encrypted recovery -----------------
+
+def _validated_runtime(entry, port, value, check_devices=False):
+    profile = external_runtime_profile(entry)
+    builtin = profile.get("persistent_mounts") or []
+    targets = [m.get("target") for m in builtin if isinstance(m, dict) and isinstance(m.get("target"), str)]
+    if value and value.get("mounts") and any(isinstance(m, dict) and m.get("name") == "custom-mounts" for m in builtin):
+        raise ValueError("Integration uses reserved custom-mounts storage")
+    return normalize_runtime(value, port, targets, check_devices=check_devices)
+
+
+def _udp_bound(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.bind(("0.0.0.0", int(port)))
+            return False
+        except OSError:
+            return True
+
+
+def _reserve_mappings(iid, runtime, old):
+    requested = {(p["host"], p["protocol"]) for p in runtime["ports"]}
+    previous = {(p["host"], p["protocol"]) for p in (old.get("advanced_runtime") or {}).get("ports", [])}
+    for other, rec in load_state()["integrations"].items():
+        if other == iid:
+            continue
+        claimed = {(rec.get("port"), "tcp")} | {(p["host"], p["protocol"]) for p in (rec.get("advanced_runtime") or {}).get("ports", [])}
+        if requested & claimed:
+            raise HTTPException(409, "Additional port is reserved by another integration")
+    with _jobs_lock:
+        for j in JOBS.values():
+            if j.integration_id != iid and j.status == "running":
+                claimed = {(j.port, "tcp")} | getattr(j, "extra_ports", set())
+                if claimed & requested:
+                    raise HTTPException(409, "Additional port is reserved by an active job")
+    for port, protocol in requested - previous:
+        if (_host_port_bound(port) if protocol == "tcp" else _udp_bound(port)):
+            raise HTTPException(409, f"Additional {protocol.upper()} port {port} is occupied")
+    return requested
+
+
+def _owned_container(iid, required=True):
+    c = _container_for(iid)
+    if c is None:
+        if required:
+            raise HTTPException(404, "Container not found")
+        return None
+    c.reload()
+    labels = (c.attrs.get("Config") or {}).get("Labels") or {}
+    if labels.get(LABEL_MANAGED) != "managed" or labels.get(LABEL_INSTANCE, iid) != iid:
+        raise HTTPException(409, "Container is not managed by this installer")
+    return c
+
+
+def _restore_manifest_data():
+    if RESTORE_MANIFEST.exists():
+        return json.loads(RESTORE_MANIFEST.read_text())
+    return {"instances": {}}
+
+
+def _desired_restore_state(iid):
+    row = _restore_manifest_data().get("instances", {}).get(iid)
+    if row:
+        state = row.get("state")
+        return state if state in ("running", "restarting", "paused") else "exited"
+    return None
+
+
+def _reconfigure_extended(rec, job, runtime=None, prepare_change=None):
+    try:
+        iid = rec["id"]
+        c = _owned_container(iid, required=False)
+        image = c.image.id if c else rec.get("image_id") or rec.get("image")
+        if not image:
+            raise RuntimeError("No retained image; rebuild integration first")
+        desired = _desired_restore_state(iid) if c is None else None
+        if c is None and desired is None:
+            raise RuntimeError("Container missing; rebuild integration first")
+        _run_container(entry_from_record(rec), iid, rec.get("instance", 1), image, rec.get("source", "image"),
+                       int(rec["port"]), rec.get("env") or {}, rec.get("entrypoint") or None, job,
+                       rec.get("version") or "latest", rec.get("stack"), selection=version_selection(rec),
+                       advanced_runtime=runtime, prepare_change=prepare_change, restore_state=desired)
+        job.finish("success")
+    except Exception as exc:
+        job.finish("error", f"Advanced configuration failed: {exc}")
+
+
+class AdvancedRuntimeBody(BaseModel):
+    settings: dict[str, Any]
+
+
+@app.get("/api/instances/{instance_id}/advanced-runtime", dependencies=[Depends(require_token)])
+def api_advanced_runtime(instance_id: str):
+    rec = _installed_record(instance_id)
+    return _integration_setup_response({"settings": _validated_runtime(entry_from_record(rec), rec["port"], rec.get("advanced_runtime"))})
+
+
+@app.put("/api/instances/{instance_id}/advanced-runtime", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_save_advanced_runtime(instance_id: str, body: AdvancedRuntimeBody):
+    _ensure_instance_idle(instance_id)
+    rec = _installed_record(instance_id)
+    try:
+        runtime = _validated_runtime(entry_from_record(rec), rec["port"], body.settings, check_devices=True)
+    except (ValueError, TypeError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+    if not docker_available():
+        raise HTTPException(503, "Docker is not available")
+    ports = _reserve_mappings(instance_id, runtime, rec)
+    job = new_job("advanced-config", instance_id, int(rec["port"]))
+    job.extra_ports = ports
+    threading.Thread(target=_reconfigure_extended, args=(rec, job, runtime), daemon=True).start()
+    return {"job_id": job.id}
+
+
+@app.get("/api/instances/{instance_id}/container-inspection", dependencies=[Depends(require_token)])
+def api_container_inspection(instance_id: str, reveal_environment: bool = False):
+    _installed_record(instance_id)
+    return _integration_setup_response(inspection(_owned_container(instance_id), reveal_environment))
+
+
+def _config_root(iid):
+    _installed_record(iid)
+    instance_name(iid)
+    return CONFIG_DIR / iid
+
+
+@app.get("/api/instances/{instance_id}/config-files", dependencies=[Depends(require_token)])
+def api_config_files(instance_id: str):
+    try:
+        return _integration_setup_response(config_files(_config_root(instance_id)))
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/instances/{instance_id}/config-file", dependencies=[Depends(require_token)])
+def api_read_config_file(instance_id: str, path: str):
+    try:
+        return _integration_setup_response(read_config(_config_root(instance_id), path))
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+class ConfigFileBody(BaseModel):
+    path: str
+    content: str
+    etag: str
+
+
+def _config_history_root(iid):
+    return private_dir(private_dir(DATA_DIR / "config-history") / instance_name(iid))
+
+
+def _save_file_version(iid, path, previous):
+    root = _config_history_root(iid)
+    version = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}.json"
+    atomic_json(root / version, {"path": path, "content": previous["content"], "etag": previous["etag"],
+                                 "created_at": time.time()})
+    for item in sorted(root.glob("*.json"), reverse=True)[50:]:
+        item.unlink()
+
+
+@app.get("/api/instances/{instance_id}/config-file-history", dependencies=[Depends(require_token)])
+def api_config_file_history(instance_id: str, path: str):
+    _installed_record(instance_id)
+    rows = []
+    for item in sorted(_config_history_root(instance_id).glob("*.json"), reverse=True):
+        if item.is_symlink():
+            continue
+        data = json.loads(item.read_text())
+        if data.get("path") == path:
+            rows.append({"id": item.stem, "created_at": data["created_at"], "etag": data["etag"]})
+    return _integration_setup_response({"versions": rows})
+
+
+@app.get("/api/instances/{instance_id}/config-file-history/{version_id}", dependencies=[Depends(require_token)])
+def api_config_file_version(instance_id: str, version_id: str):
+    _installed_record(instance_id)
+    if not re.fullmatch(r"\d+-[a-f0-9]{8}", version_id):
+        raise HTTPException(400, "Invalid file version")
+    path = _config_history_root(instance_id) / (version_id + ".json")
+    if not path.is_file() or path.is_symlink():
+        raise HTTPException(404, "File version not found")
+    return _integration_setup_response(json.loads(path.read_text()))
+
+
+@app.put("/api/instances/{instance_id}/config-file", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_write_config_file(instance_id: str, body: ConfigFileBody):
+    _ensure_instance_idle(instance_id)
+    rec = _installed_record(instance_id)
+    root = _config_root(instance_id)
+    try:
+        previous = read_config(root, body.path)
+        if previous["etag"] != body.etag:
+            raise HTTPException(409, "Configuration changed; reload before saving")
+        validate_text(body.path, body.content)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+    if not docker_available():
+        raise HTTPException(503, "Docker is not available")
+    def prepare():
+        old = read_config(root, body.path)
+        if old["etag"] != body.etag:
+            raise RuntimeError("Configuration changed before the container stopped")
+        _save_file_version(instance_id, body.path, old)
+        write_config(root, body.path, body.content, body.etag)
+    job = new_job("config-file-edit", instance_id, int(rec["port"]))
+    threading.Thread(target=_reconfigure_extended, args=(rec, job, None, prepare), daemon=True).start()
+    return {"job_id": job.id}
+
+
+@app.get("/api/storage", dependencies=[Depends(require_token)])
+def api_storage():
+    rows = []
+    records = load_state()["integrations"]
+    for iid, rec in records.items():
+        image_size = None
+        try:
+            image = get_docker().images.get(rec.get("image_id") or rec.get("image"))
+            image_size = image.attrs.get("Size")
+        except Exception:
+            pass
+        rows.append({"id": iid, "name": rec.get("label") or iid, "image_bytes": image_size,
+                     "image_id": rec.get("image_id"),
+                     "source_bytes": tree_size(APPS_DIR / (rec.get("integration_id") or iid)),
+                     "config_bytes": tree_size(CONFIG_DIR / iid),
+                     "runtime_bytes": tree_size(RUNTIME_DATA_DIR / iid),
+                     "file_history_bytes": tree_size(DATA_DIR / "config-history" / iid)})
+    disk = shutil.disk_usage(DATA_DIR)
+    return _integration_setup_response({"instances": rows, "backup_bytes": sum(p.stat().st_size for p in backup_files(BACKUP_DIR)),
+                                       "monitoring_bytes": sum(p.stat().st_size for p in DATA_DIR.glob("monitoring.sqlite3*") if p.is_file()),
+                                       "disk": {"total": disk.total, "free": disk.free}})
+
+
+class RepositoryCredentialBody(BaseModel):
+    repository: str
+    token: str = ""
+
+
+@app.get("/api/repository-credentials", dependencies=[Depends(require_token)])
+def api_repository_credentials():
+    return _integration_setup_response({"repositories": sorted(REPO_CREDENTIALS.load())})
+
+
+@app.put("/api/repository-credentials", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_save_repository_credentials(body: RepositoryCredentialBody):
+    _ensure_maintenance_idle()
+    key = repo_key(normalize_repository_url(body.repository))
+    if not key:
+        raise HTTPException(400, "A GitHub HTTPS repository is required")
+    try:
+        REPO_CREDENTIALS.save(key, body.token)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"repository": key, "configured": bool(body.token)}
+
+
+@app.get("/api/metrics/history", dependencies=[Depends(require_token)])
+def api_metrics_history(hours: int = Query(24, ge=1, le=720), ids: str = ""):
+    records = load_state()["integrations"]
+    wanted = list(dict.fromkeys(ids.split(","))) if ids else list(records)[:20]
+    wanted = [iid for iid in wanted if iid in records]
+    if len(wanted) > 40:
+        raise HTTPException(400, "Select at most 40 integrations")
+    result = HISTORY.query(wanted, hours)
+    result["instances"] = [{"id": iid, "name": records[iid].get("label") or iid} for iid in wanted]
+    return _integration_setup_response(result)
+
+
+class RecoveryPolicyBody(BaseModel):
+    policy: dict[str, Any]
+    reset: bool = False
+
+
+@app.get("/api/instances/{instance_id}/recovery-policy", dependencies=[Depends(require_token)])
+def api_recovery_policy(instance_id: str):
+    _installed_record(instance_id)
+    return _integration_setup_response(HISTORY.recovery(instance_id))
+
+
+@app.put("/api/instances/{instance_id}/recovery-policy", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_save_recovery_policy(instance_id: str, body: RecoveryPolicyBody):
+    _ensure_instance_idle(instance_id)
+    _installed_record(instance_id)
+    try:
+        policy = normalize_policy(body.policy)
+        row = HISTORY.set_policy(instance_id, policy, body.reset)
+        if policy["enabled"] and not row["suspended"] and not row["attempts"]:
+            container = _owned_container(instance_id, required=False)
+            if container is None or container.status not in ("running", "restarting"):
+                HISTORY.suspend(instance_id, True)
+        return HISTORY.recovery(instance_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+def _recovery_reason(rec):
+    """Distinguish verified failures from auth-required, idle, setup and unreachable Remotes."""
+    c = _owned_container(rec["id"], required=False)
+    if c is None:
+        return None, []
+    if c.status in ("dead", "restarting") or (c.status == "exited" and c.attrs.get("State", {}).get("ExitCode") not in (0, None)):
+        return "container", []
+    if c.status != "running":
+        return None, []
+    if (c.attrs.get("State", {}).get("Health") or {}).get("Status") == "unhealthy":
+        return "container", []
+    if tcp_probe(rec["port"])["status"] != "ok":
+        return "protocol", []
+    probe = websocket_probe(rec["port"], _runtime_ws_path(entry_from_record(rec)), timeout=4)
+    if probe["status"] == "error":
+        return "protocol", []
+    bad = [row["remote_id"] for row in _connectivity_service().inspect(rec)
+           if row["registration"]["status"] == "ok" and row["connection"]["status"] == "error"]
+    return ("remote" if bad else None), bad
+
+
+def _recovery_setup_idle(rec):
+    for remote in load_remotes().get("remotes", {}).values():
+        core = CoreRead(remote_request, remote)
+        try:
+            driver = core.driver(rec["driver_id"])
+            if not driver or driver.get("driver_url") != _expected_driver_url(remote, rec):
+                continue
+            session = core.get("/intg/setup/" + quote(rec["driver_id"]), missing=True)
+            if isinstance(session, dict) and session.get("state") in ("NEW", "SETUP", "WAIT_USER_ACTION"):
+                return False
+        except Exception:
+            # Unknown or offline Remotes are not grounds for an automatic recovery action.
+            continue
+    return True
+
+
+def _recovery_worker(rec, job, action, bad_remotes):
+    iid = rec["id"]
+    try:
+        if not _recovery_setup_idle(rec):
+            raise RuntimeError("Native setup is in progress")
+        if action == "restart":
+            c = _owned_container(iid)
+            job.stage(30, "Restarting unhealthy container")
+            c.restart(timeout=15)
+            _verify_container_started(c, job, int(rec["port"]))
+            _verify_application(int(rec["port"]), entry_from_record(rec), job)
+        else:
+            job.stage(30, "Reconnecting matching Remote registrations")
+            for rid in bad_remotes:
+                core, _, driver, _ = _management_core(rid, iid)
+                if driver.get("enabled") is False:
+                    continue
+                for instance in core.instances(rec["driver_id"]):
+                    if instance.get("enabled") is not False:
+                        response = remote_request(core.remote, "PUT", "/intg/instances/" +
+                            quote(instance["integration_id"]) + "?cmd=CONNECT", timeout=15)
+                        response.raise_for_status()
+        reason, remaining = _recovery_reason(rec)
+        if reason:
+            raise RuntimeError("Recovery action completed but failure is still present")
+        HISTORY.outcome(iid, "Recovery checks passed")
+        record_event("state", iid, "Automatic recovery checks passed")
+        job.finish("success")
+    except Exception as exc:
+        HISTORY.outcome(iid, f"Recovery incomplete ({type(exc).__name__})")
+        record_event("error", iid, f"Automatic recovery incomplete ({type(exc).__name__})")
+        job.finish("error", f"Automatic recovery incomplete: {exc}")
+
+
+def _check_recovery(iid, rec):
+    row = HISTORY.recovery(iid)
+    if not row["policy"]["enabled"] or row["suspended"] or row["latched"]:
+        return
+    try:
+        _ensure_instance_idle(iid)
+        reason, bad = _recovery_reason(rec)
+        if reason and not _recovery_setup_idle(rec):
+            return
+        with _allocation_lock:
+            _ensure_instance_idle(iid)
+            current = load_state()["integrations"].get(iid)
+            if not current or current.get("updated_at") != rec.get("updated_at"):
+                return
+            action = HISTORY.observe(iid, reason)
+            if not action:
+                return
+            job = new_job("automatic-recovery", iid, int(rec["port"]))
+        threading.Thread(target=_recovery_worker, args=(rec, job, action, bad), daemon=True).start()
+    except Exception:
+        return
+
+
+# ---- scheduled encrypted backup and disaster recovery -----------------------
+
+_backup_schedule_lock = threading.Lock()
+_backup_tickets = {}
+_backup_tickets_lock = threading.Lock()
+
+
+def _backup_schedule():
+    try:
+        return json.loads(BACKUP_SCHEDULE_FILE.read_text())
+    except FileNotFoundError:
+        return schedule_settings({})
+
+
+def _backup_metadata(records):
+    return {"settings.json": load_settings(), "remotes.json": load_remotes(),
+            "alerts.json": load_alert_settings(), "repository-credentials.json": REPO_CREDENTIALS.load(),
+            "recovery-policies.json": HISTORY.export_policies(records)}
+
+
+def _backup_job(job, password, scheduled):
+    try:
+        records = load_state()["integrations"]
+        filename = create_backup(BACKUP_DIR, BACKUP_FREEZE_FILE, records, _backup_metadata(records),
+                                 {"config": CONFIG_DIR, "integration-data": RUNTIME_DATA_DIR, "apps": APPS_DIR},
+                                 get_docker(), _container_for, password, job)
+        with _backup_schedule_lock:
+            schedule = _backup_schedule()
+            if scheduled:
+                schedule.update({"last_success": time.time(), "last_error": ""})
+                atomic_json(BACKUP_SCHEDULE_FILE, schedule)
+            if schedule.get("enabled"):
+                prune_backups(BACKUP_DIR, schedule["retain"])
+        record_event("state", None, "Encrypted disaster backup created")
+        job.finish("success", filename)
+    except Exception as exc:
+        if scheduled:
+            with _backup_schedule_lock:
+                schedule = _backup_schedule()
+                schedule["last_error"] = f"Backup failed ({type(exc).__name__})"
+                atomic_json(BACKUP_SCHEDULE_FILE, schedule)
+        record_event("error", None, f"Encrypted backup failed ({type(exc).__name__})")
+        job.finish("error", f"Backup failed: {type(exc).__name__}; check available disk and Docker state")
+
+
+def _queue_backup(password, scheduled=False):
+    if not isinstance(password, str) or not 12 <= len(password) <= 1024:
+        raise HTTPException(400, "Passphrase must contain 12–1024 characters")
+    _ensure_maintenance_idle()
+    if not docker_available():
+        raise HTTPException(503, "Docker is not available")
+    job = new_job("system-backup", "backup")
+    if scheduled:
+        with _backup_schedule_lock:
+            schedule = _backup_schedule()
+            schedule["last_attempt"] = time.time()
+            atomic_json(BACKUP_SCHEDULE_FILE, schedule)
+    threading.Thread(target=_backup_job, args=(job, password, scheduled), daemon=True).start()
+    return {"job_id": job.id}
+
+
+class BackupScheduleBody(BaseModel):
+    enabled: bool = False
+    interval_hours: int = 24
+    retain: int = 7
+    passphrase: str = ""
+
+
+class PortableBackupBody(BaseModel):
+    passphrase: str
+
+
+@app.get("/api/backups", dependencies=[Depends(require_token)])
+def api_portable_backups():
+    return _integration_setup_response({"schedule": public_schedule(_backup_schedule()),
+        "files": [{"name": p.name, "size": p.stat().st_size, "created_at": p.stat().st_mtime}
+                  for p in backup_files(BACKUP_DIR)],
+        "recovery_required": BACKUP_FREEZE_FILE.exists() or (DATA_DIR / ".disaster-import" / "journal.json").exists(),
+        "restored_instances": _restore_manifest_data().get("instances", {})})
+
+
+@app.put("/api/backups/schedule", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_backup_schedule(body: BackupScheduleBody):
+    _ensure_system_idle()
+    with _backup_schedule_lock:
+        try:
+            schedule = schedule_settings(body.model_dump(), _backup_schedule())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        atomic_json(BACKUP_SCHEDULE_FILE, schedule)
+    return public_schedule(schedule)
+
+
+@app.post("/api/backups/create", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_create_portable_backup(body: PortableBackupBody):
+    return _queue_backup(body.passphrase)
+
+
+@app.post("/api/backups/{filename}/download-ticket", dependencies=[Depends(require_token)])
+def api_backup_download_ticket(filename: str):
+    try:
+        backup_path(BACKUP_DIR, filename)
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(404, "Backup not found")
+    ticket = secrets.token_urlsafe(32)
+    with _backup_tickets_lock:
+        now = time.time()
+        for key, row in list(_backup_tickets.items()):
+            if row[1] < now:
+                _backup_tickets.pop(key)
+        if len(_backup_tickets) >= 100:
+            raise HTTPException(429, "Too many pending download tickets")
+        _backup_tickets[ticket] = (filename, now+60)
+    return {"url": "/api/backup-download/" + ticket}
+
+
+@app.get("/api/backup-download/{ticket}")
+def api_backup_download(ticket: str):
+    # Single-use short-lived capability only for an already encrypted backup.
+    with _backup_tickets_lock:
+        row = _backup_tickets.pop(ticket, None)
+    if not row or row[1] < time.time():
+        raise HTTPException(404, "Download expired")
+    try:
+        path = backup_path(BACKUP_DIR, row[0])
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(404, "Backup not found")
+    return FileResponse(path, filename=path.name, media_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
+@app.delete("/api/backups/{filename}", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_delete_portable_backup(filename: str):
+    _ensure_system_idle()
+    try:
+        backup_path(BACKUP_DIR, filename).unlink()
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(404, "Backup not found")
+    return {"deleted": True}
+
+
+def _assert_fresh_restore():
+    if load_state()["integrations"]:
+        raise HTTPException(409, "Disaster recovery requires an empty installer; use a fresh host/data directory")
+    if not docker_available():
+        raise HTTPException(503, "Docker is not available")
+    if get_docker().containers.list(all=True, filters={"label": f"{LABEL_MANAGED}=managed"}):
+        raise HTTPException(409, "Managed containers already exist; use a fresh host")
+    for directory in (CONFIG_DIR, RUNTIME_DATA_DIR, APPS_DIR):
+        if directory.is_symlink() or (directory.exists() and any(directory.iterdir())):
+            raise HTTPException(409, "Existing persistent data found; use a fresh data directory")
+
+
+def _recreate_missing(rec, desired, job):
+    iid = rec["id"]
+    image = rec.get("image_id")
+    if not image:
+        raise RuntimeError("Exact recovery image missing")
+    get_docker().images.get(image)
+    resolve_port(int(rec["port"]), iid)
+    runtime = _validated_runtime(entry_from_record(rec), rec["port"], rec.get("advanced_runtime"), check_devices=True)
+    _reserve_mappings(iid, runtime, {})
+    _run_container(entry_from_record(rec), iid, rec.get("instance", 1), image,
+                   rec.get("source", "image"), rec["port"], rec.get("env") or {}, rec.get("entrypoint") or None,
+                   job, rec.get("version") or "latest", rec.get("stack"), selection=version_selection(rec),
+                   restore_state=desired)
+    HISTORY.suspend(iid, desired not in ("running", "restarting"))
+
+
+def _disaster_restore_job(upload, password, job):
+    global _settings_cache
+    imported = False
+    try:
+        with tempfile.TemporaryDirectory(prefix=".restore-", dir=DATA_DIR) as work:
+            work = Path(work)
+            archive = work / "authenticated.tar.gz"
+            stage = work / "staging"
+            stage.mkdir(mode=0o700)
+            job.stage(5, "Authenticating encrypted backup")
+            decrypt_archive(upload, archive, password)
+            job.stage(15, "Validating portable archive")
+            manifest, state = extract_portable(archive, stage)
+            # Do not overwrite the destination's access token or service unit.
+            settings = json.loads((stage / "settings.json").read_text()) if (stage / "settings.json").exists() else {}
+            destination = load_settings()
+            for key in ("token", "update_service"):
+                settings[key] = destination.get(key, "")
+            settings["setup_complete"] = True
+            atomic_json(stage / "settings.json", settings)
+            if (stage / "remotes.json").exists():
+                remotes = json.loads((stage / "remotes.json").read_text())
+                for remote in remotes.get("remotes", {}).values():
+                    remote["advertise_ip"] = ""  # must be redetected on the new host
+                atomic_json(stage / "remotes.json", remotes)
+            job.stage(25, "Loading exact Docker images")
+            client = get_docker()
+            for image in manifest["images"]:
+                with (stage / "images" / (image[7:] + ".tar")).open("rb") as stream:
+                    client.images.load(stream)
+                client.images.get(image)
+            _assert_fresh_restore()
+            for iid, rec in state["integrations"].items():
+                if _container_for(iid) is not None:
+                    raise RuntimeError("Unmanaged container name conflict")
+                _validated_runtime(entry_from_record(rec), rec["port"], rec.get("advanced_runtime"))
+            job.stage(50, "Importing verified deployment data")
+            import_fresh(DATA_DIR, stage, (BACKUP_FILES - {"recovery-policies.json"}) | BACKUP_TREES, manifest)
+            imported = True
+            _settings_cache = None
+            policies = json.loads((stage / "recovery-policies.json").read_text()) if (stage / "recovery-policies.json").exists() else {}
+            failed = []
+            for index, (iid, rec) in enumerate(load_state()["integrations"].items()):
+                job.stage(55 + int(40 * index / max(1, len(state["integrations"]))), f"Recreating {iid}")
+                child = Job("disaster-recreate", iid)
+                try:
+                    desired = _desired_restore_state(iid)
+                    _recreate_missing(rec, desired, child)
+                    if iid in policies:
+                        HISTORY.set_policy(iid, policies[iid], reset=True)
+                    job.log(f"Restored {iid} ({desired})")
+                except Exception as exc:
+                    failed.append(iid)
+                    job.log(f"Could not recreate {iid}: {type(exc).__name__}")
+                    for line in child.lines[-5:]:
+                        job.log(line)
+            if failed:
+                job.finish("error", "Data restored; retry missing containers from Backups: " + ", ".join(failed))
+            else:
+                job.finish("success", "Data and containers restored. Review Remote endpoints in Registrations.")
+    except Exception as exc:
+        job.finish("error", ("Data imported; review missing containers. " if imported else "No deployment data committed. ") +
+                   f"Disaster recovery failed ({type(exc).__name__})")
+    finally:
+        Path(upload).unlink(missing_ok=True)
+        _request_snapshots("runtime", "stats", "registry", "remotes", "overview")
+
+
+@app.post("/api/backups/restore", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_restore_portable_backup(file: UploadFile = File(...), passphrase: str = Form(...)):
+    _ensure_maintenance_idle()
+    _assert_fresh_restore()
+    if not 12 <= len(passphrase) <= 1024:
+        raise HTTPException(400, "Passphrase must contain 12–1024 characters")
+    job = new_job("system-restore", "backup")
+    fd, filename = tempfile.mkstemp(prefix=".encrypted-upload-", dir=DATA_DIR)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            shutil.copyfileobj(file.file, stream, length=1024*1024)
+        threading.Thread(target=_disaster_restore_job, args=(filename, passphrase, job), daemon=True).start()
+    except Exception:
+        Path(filename).unlink(missing_ok=True)
+        job.finish("error", "Could not stage encrypted upload")
+        raise HTTPException(500, "Could not stage encrypted upload")
+    return {"job_id": job.id}
+
+
+def _retry_recreate_job(rec, desired, job):
+    try:
+        _recreate_missing(rec, desired, job)
+        job.finish("success")
+    except Exception as exc:
+        job.finish("error", f"Recreation failed: {exc}")
+
+
+@app.post("/api/backups/recreate/{instance_id}", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_retry_recreate(instance_id: str):
+    _ensure_instance_idle(instance_id)
+    rec = _installed_record(instance_id)
+    desired = _desired_restore_state(instance_id)
+    if desired is None or _container_for(instance_id) is not None:
+        raise HTTPException(409, "Only missing restored containers can be recreated")
+    runtime = _validated_runtime(entry_from_record(rec), rec["port"], rec.get("advanced_runtime"))
+    mappings = _reserve_mappings(instance_id, runtime, {})
+    job = new_job("disaster-recreate", instance_id, rec["port"])
+    job.extra_ports = mappings
+    threading.Thread(target=_retry_recreate_job, args=(rec, desired, job), daemon=True).start()
+    return {"job_id": job.id}
+
+
+@app.post("/api/backups/recover", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_recover_backup():
+    if not _startup_ready.is_set() or any(j.status == "running" for j in list(JOBS.values())):
+        raise HTTPException(409, "Another operation is running")
+    try:
+        recover_import(DATA_DIR)
+        resume_frozen(BACKUP_FREEZE_FILE, _container_for)
+    except Exception as exc:
+        raise HTTPException(409, f"Backup recovery remains incomplete ({type(exc).__name__})")
+    return {"recovered": True}
+
+
+def _p2_monitor():
+    from concurrent.futures import ThreadPoolExecutor
+    while True:
+        try:
+            _ensure_system_idle()
+            records = load_state()["integrations"]
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(lambda row: _check_recovery(*row), records.items()))
+            with _allocation_lock:
+                schedule = _backup_schedule()
+                if schedule_due(schedule):
+                    _queue_backup(schedule["passphrase"], scheduled=True)
+        except Exception:
+            pass
+        time.sleep(60)
+
+
 # ---- comprehensive health overview ------------------------------------------
 
 
@@ -4479,6 +5188,7 @@ async def api_restore(file: UploadFile = File(...)) -> dict[str, Any]:
     data = await file.read()
     with _allocation_lock:
         _ensure_maintenance_idle()
+        _assert_fresh_restore()
         try:
             restore_backup(data, DATA_DIR)
         except Exception as exc:  # noqa: BLE001
@@ -4514,12 +5224,12 @@ async def api_instance_restore(instance_id: str, file: UploadFile = File(...)) -
             "config": CONFIG_DIR / instance_id,
             "integration-data": RUNTIME_DATA_DIR / instance_id,
         }
-        try:
-            restore_instance_backup(data, destinations)
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(400, f"Invalid backup archive: {exc}")
-        record_event("state", instance_id, "restored instance config and integration data from backup")
-        return {"status": "restored", "note": "Restart or rebuild the instance to apply."}
+        rec = _installed_record(instance_id)
+        if not docker_available():
+            raise HTTPException(503, "Docker is not available")
+        job = new_job("instance-restore", instance_id, int(rec["port"]))
+        threading.Thread(target=_reconfigure_extended, args=(rec, job, None, lambda: restore_instance_backup(data, destinations)), daemon=True).start()
+        return {"job_id": job.id, "status": "queued"}
 
 
 class ReconcileOptions(BaseModel):
