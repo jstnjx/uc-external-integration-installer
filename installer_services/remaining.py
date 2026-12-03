@@ -80,8 +80,6 @@ def apply_exclusions(rec, result, now=None):
     reasons=[]
     if result.get("latest_version") in controls.get("skip",[]):
         reasons.append("Excluded release")
-    if controls.get("suspended"):
-        reasons.append("Automatic updates suspended")
     until=controls.get("postpone_until")
     if until:
         try:
@@ -89,7 +87,7 @@ def apply_exclusions(rec, result, now=None):
                 reasons.append("Updates postponed")
         except ValueError:
             pass
-    return {**result,"blocked":bool(reasons),"blocked_reason":"; ".join(reasons)}
+    return {**result,"blocked":bool(reasons),"blocked_reason":"; ".join(reasons),"auto_blocked":bool(reasons or controls.get("suspended"))}
 
 
 def presentation(value):

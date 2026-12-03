@@ -33,6 +33,7 @@ class OperationsStore:
                 id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, created REAL NOT NULL,
                 snapshot TEXT NOT NULL, data TEXT NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS deployments_instance ON deployments(instance_id, created)")
+            db.execute("CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, updated REAL, data TEXT NOT NULL)")
             with db:
                 yield db
         finally:
@@ -110,3 +111,11 @@ class OperationsStore:
     def remove_deployments(self, iid):
         with self.connect() as db:
             db.execute("DELETE FROM deployments WHERE instance_id=?", (iid,))
+
+    def save_batch(self, data):
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO batches VALUES (?,?,?)", (data["id"], time.time(), json.dumps(data)))
+
+    def batches(self):
+        with self.connect() as db:
+            return [json.loads(row[0]) for row in db.execute("SELECT data FROM batches ORDER BY updated")]

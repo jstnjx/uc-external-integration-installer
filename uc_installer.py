@@ -1599,6 +1599,7 @@ def _queue_worker():
         try:
             if not job or job.status != "running":
                 continue
+            _ensure_system_idle()
             recipe = _operations().claim(identity)
             if not recipe:
                 job.finish("error", "Queued recipe unavailable")
@@ -4239,11 +4240,64 @@ class BatchUpdateBody(BaseModel):
     stop_on_error: bool = True
 
 
+def _recover_update_batches():
+    store = _operations()
+    for saved in store.batches():
+        if saved.get("status") != "running":
+            continue
+        def restored_job(identity, kind, iid, port=None):
+            data = store.get_job(identity) or {}
+            job = Job(kind, iid)
+            job.id = identity
+            job.created = data.get("created", time.time())
+            job.port = port
+            job.lines = data.get("lines", [])
+            job.persistent = True
+            return job
+        parent = restored_job(saved["id"], "batch-update", "batch:"+saved["id"])
+        items = []
+        outcomes = {}
+        for row in saved["items"]:
+            iid = row["instance_id"]
+            rec = load_state()["integrations"].get(iid) or {}
+            child = restored_job(row["job_id"], "batch-member", iid, row.get("port",rec.get("port")))
+            outcome = row["outcome"]
+            persisted = store.get_job(child.id) or {}
+            if outcome == "running":
+                outcome = "success" if persisted.get("status") == "success" else "error"
+            if outcome == "queued" and (not rec or iid in [j.integration_id for j in JOBS.values() if j.status=="running"]):
+                outcome = "error"
+            if outcome == "queued":
+                JOBS[child.id] = child
+                child.persist()
+            else:
+                child.status = "success" if outcome == "success" else "error"
+                child.progress = 100 if outcome == "success" else row.get("progress",0)
+                child.persist()
+            items.append({**row,"job":child})
+            outcomes[iid] = outcome
+        JOBS[parent.id] = parent
+        parent.persist()
+        batch = Batch(parent,items,saved["stop_on_error"],persist=store.save_batch)
+        batch.outcomes.update(outcomes)
+        if saved.get("stop_requested"):
+            batch.stopping.set()
+        batch.save()
+        with _batches_lock:
+            _batches[parent.id] = batch
+        threading.Thread(target=_batch_update_worker,args=(batch,),daemon=True).start()
+
+
 def _batch_update_worker(batch):
+    _startup_ready.wait()
     def execute(item):
         rec = _installed_record(item["instance_id"])
         if str(rec.get("version") or "latest") != item["installed_version"]:
             raise RuntimeError("Installed version changed after batch review")
+        if apply_exclusions(rec,{"latest_version":item["version"]})["blocked"]:
+            raise RuntimeError("Update excluded since batch review")
+        if _deployment_pending(item["instance_id"]):
+            raise RuntimeError("Deployment recovery required")
         do_rebuild(rec, item["job"], version=item["version"], preserve_selection=True)
     batch.run(execute)
 
@@ -4286,7 +4340,8 @@ def api_create_update_batch(body: BatchUpdateBody):
             job.finish("error", "Batch reservation cancelled")
         parent.finish("error", "Batch reservation failed")
         raise
-    batch = Batch(parent, selections, body.stop_on_error)
+    batch = Batch(parent, selections, body.stop_on_error, persist=_operations().save_batch)
+    batch.save()
     with _batches_lock:
         if len(_batches) >= 50:
             for key, old in list(_batches.items()):
@@ -5368,8 +5423,13 @@ def _archive_deployment(iid, journal, previous, existing):
         rec["image_id"] = existing.image.id
     file = retain_snapshot(SNAPSHOT_DIR,iid,journal,rec)
     if rec.get("image_id"):
-        image = get_docker().images.get(rec["image_id"])
-        image.tag("uc-history/"+iid, tag=file.name.removesuffix(".tar.gz").lower())
+        try:
+            image = get_docker().images.get(rec["image_id"])
+            if not image.tag("uc-history/"+iid, tag=file.name.removesuffix(".tar.gz").lower()):
+                raise RuntimeError("Unable to retain previous image")
+        except Exception:
+            if existing is not None:
+                raise
     _operations().archive(iid,file.name,rec)
     retained = {p.name.removesuffix(".tar.gz").lower() for p in list_snapshots(SNAPSHOT_DIR,iid)}
     # Drop only our own old retention tags, not images used by other deployments.
@@ -5634,7 +5694,8 @@ def api_duplicate_instance(instance_id: str,body: DuplicateBody):
     integration_id=rec.get("integration_id") or instance_id
     iid,ordinal=next_instance_id(integration_id)
     used={r.get("driver_id") for r in load_state()["integrations"].values()}
-    while instance_driver_id(entry_base_driver_id(entry),ordinal) in used:
+    reserved = set(load_state()["integrations"]) | {j.integration_id for j in JOBS.values() if j.status=="running"}
+    while instance_driver_id(entry_base_driver_id(entry),ordinal) in used or iid in reserved:
         ordinal+=1
         iid=f"{integration_id}-i{ordinal}"
     port=resolve_port(body.port,iid)
@@ -5681,6 +5742,8 @@ class OrphanRepairBody(BaseModel):
 @serialize_allocation
 def api_remove_unmatched(rid: str,driver_id: str,body: OrphanRepairBody):
     _ensure_system_idle()
+    if not body.acknowledge_dependencies:
+        raise HTTPException(400,"Explicit dependency acknowledgement required")
     if any(r.get("driver_id")==driver_id for r in load_state()["integrations"].values()):
         raise HTTPException(409,"Driver now matches an installed instance; refresh")
     remote=_get_remote_or_404(rid)
@@ -6871,6 +6934,7 @@ def _startup_reconcile():
                     record_event("error", iid, f"Deployment recovery incomplete ({type(exc).__name__}); retry from diagnostics")
             reconcile_state()
             _recover_queued_jobs()
+            _recover_update_batches()
     except Exception as exc:
         record_event("error", None, f"Startup recovery failed ({type(exc).__name__})")
     finally:

@@ -91,7 +91,7 @@
     const target=UPDATES[id]?.latest_version;
     if(target)m.body.append(btn('Exclude current target '+String(target).slice(0,20),()=>{const rows=skip.value.split('\n').filter(Boolean);if(!rows.includes(target))rows.push(target);skip.value=rows.join('\n');}));
     const until=input(m.body,'Postpone until',s.postpone_until?localDate(s.postpone_until):'','datetime-local');
-    const suspended=check(m.body,'Temporarily suspend update actions',!!s.suspended);
+    const suspended=check(m.body,'Temporarily suspend automatic updates',!!s.suspended);
     function sync(){ref.disabled=!['branch','commit'].includes(channel.value);image.disabled=channel.value!=='image';}
     channel.onchange=sync;sync();
     m.body.append(p('Custom Git channels resolve to immutable commits; image tags resolve to registry digests. The automatic update policy is configured separately. Rebuild uses the tracked channel; an explicit version change is still available.'));
@@ -275,5 +275,7 @@
     if(!window.roadmapStreamConnected&&tracked.size){for(const id of [...tracked.keys()])api('/api/jobs/'+enc(id)).then(job=>{latestJobs.set(id,job);acceptJobs([...latestJobs.values()]);}).catch(()=>{});}
   },3000);
   groupNavigation();renderPresets();syncOrganization();decorateRows();
+  const logout=document.createElement('button');logout.className='btn secondary';logout.textContent='Sign out';logout.addEventListener('click',async()=>{try{await api('/api/session',{method:'DELETE'});}finally{sessionStorage.removeItem('uc_session');localStorage.removeItem('uc_token');location.reload();}});
+  const header=document.querySelector('.roadmap-nav-tools');if(header&&token())header.append(logout);
   if(TAB==='matrix')loadUnmatchedRegistrations();
 })();
