@@ -21,6 +21,8 @@ Configuration (environment variables):
 from __future__ import annotations
 
 import io
+import asyncio
+import hashlib
 from functools import wraps
 import json
 import os
@@ -42,7 +44,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -1540,6 +1542,8 @@ def serialize_allocation(fn):
 def new_job(kind: str, integration_id: str, port: int | None = None) -> Job:
     if kind != "backup-recovery":
         _ensure_system_idle()
+    if kind not in ("update", "deployment-recovery") and _setup_lease_active(integration_id):
+        raise HTTPException(409,"Native integration setup in progress")
     if kind not in ("update", "deployment-recovery") and _deployment_pending(integration_id):
         raise HTTPException(409, "Deployment recovery is required; open Connection diagnostics")
     job = Job(kind, integration_id)
@@ -1643,7 +1647,7 @@ def _pull_image(image: str, job: Job) -> bool:
     job.log(f"Looking for image {image} ...")
     try:
         last = ""
-        for chunk in client.api.pull(*image.rsplit(":", 1), stream=True, decode=True):
+        for chunk in client.api.pull(image, stream=True, decode=True):
             status = chunk.get("status")
             if chunk.get("error"):
                 raise RuntimeError(chunk["error"])
@@ -1971,8 +1975,10 @@ def _ensure_system_idle():
             raise HTTPException(409, "Backup or disaster recovery operation in progress")
 
 
-def _ensure_instance_idle(instance_id):
+def _ensure_instance_idle(instance_id, allow_setup=False):
     _ensure_system_idle()
+    if not allow_setup and _setup_lease_active(instance_id):
+        raise HTTPException(409,"Native integration setup in progress")
     with _jobs_lock:
         if any(j.integration_id == instance_id and j.status == "running" for j in JOBS.values()):
             raise HTTPException(409, "Instance operation in progress")
@@ -1985,6 +1991,8 @@ def _ensure_maintenance_idle():
     with _jobs_lock:
         if any(j.status == "running" for j in JOBS.values()):
             raise HTTPException(409, "Wait for active integration operations to finish")
+    if any(_setup_lease_active(iid) for iid in load_state()["integrations"]):
+        raise HTTPException(409,"Finish native integration setup first")
     if journals(DEPLOYMENT_DIR):
         raise HTTPException(409, "Resolve pending deployment recovery first")
 
@@ -3036,6 +3044,8 @@ def api_rebuild(instance_id: str, body: RebuildBody) -> dict[str, str]:
         raise HTTPException(404, "Instance is not installed")
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
+    if body.preserve_selection and body.version and apply_exclusions(rec,{"latest_version":body.version})["blocked"]:
+        raise HTTPException(409,"Update is excluded, postponed or suspended; review Update controls")
     job = new_job("rebuild", instance_id, int(rec["port"]))
     _enqueue(job, {"action":"rebuild","version":body.version,"preserve":body.preserve_selection,"expected":rec.get("updated_at")})
     return {"job_id": job.id}
@@ -3143,6 +3153,14 @@ def api_remove(instance_id: str, purge: bool = False, acknowledge_dependencies: 
         manifest.get("instances", {}).pop(instance_id, None)
         atomic_json(RESTORE_MANIFEST, manifest)
     if purge:
+        _operations().remove_deployments(instance_id)
+        try:
+            for image in get_docker().images.list(name="uc-history/"+instance_id):
+                for tag in image.tags:
+                    if tag.startswith("uc-history/"+instance_id+":"):
+                        get_docker().images.remove(tag,force=False)
+        except Exception:
+            pass
         shutil.rmtree(SNAPSHOT_DIR / instance_id, ignore_errors=True)
         shutil.rmtree(DATA_DIR / "config-history" / instance_id, ignore_errors=True)
         shutil.rmtree(CONFIG_DIR / instance_id, ignore_errors=True)
@@ -3209,7 +3227,8 @@ def _collect_updates() -> dict[str, Any]:
         try:
             entry = versions.get(rec.get("integration_id", integration_id), {})
             out[integration_id] = {**compute_update(rec, entry.get("versions", [])),
-                                   "policy_mode":update_policy(rec).get("mode")}
+                                   "policy_mode":update_policy(rec).get("mode"),
+                                   "controls":rec.get("update_controls") or {}}
         except Exception:  # noqa: BLE001
             out[integration_id] = {"update_available": False, "latest_version": None,
                                    "installed_version": rec.get("version")}
@@ -3860,35 +3879,53 @@ def api_integration_setup_metadata(rid: str, instance_id: str):
 def api_integration_setup_start(rid: str, instance_id: str, body: IntegrationSetupStartBody):
     _ensure_instance_idle(instance_id)
     remote, rec, driver_id = _integration_setup_target(rid, instance_id)
-    return _integration_setup_response(_setup_service().start(remote, rec, driver_id, body.setup_data, body.reconfigure))
+    data = _setup_service().start(remote, rec, driver_id, body.setup_data, body.reconfigure)
+    _touch_setup_lease(instance_id,rid,data)
+    return _integration_setup_response(data)
 
 
 @app.get("/api/remotes/{rid}/instances/{instance_id}/setup/status", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_integration_setup_status(rid: str, instance_id: str):
     remote, _, driver_id = _integration_setup_target(rid, instance_id)
-    return _integration_setup_response(_setup_service().status(remote, driver_id))
+    data = _setup_service().status(remote, driver_id)
+    _touch_setup_lease(instance_id,rid,data)
+    return _integration_setup_response(data)
 
 
 @app.put("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
 @serialize_allocation
 def api_integration_setup_input(rid: str, instance_id: str, body: IntegrationSetupInputBody):
-    _ensure_instance_idle(instance_id)
+    _ensure_instance_idle(instance_id, allow_setup=True)
+    _assert_setup_owner(instance_id,rid)
     remote, rec, driver_id = _integration_setup_target(rid, instance_id)
-    return _integration_setup_response(_setup_service().input(remote, rec, driver_id, body.input_values, body.confirm))
+    data = _setup_service().input(remote, rec, driver_id, body.input_values, body.confirm)
+    _touch_setup_lease(instance_id,rid,data)
+    return _integration_setup_response(data)
 
 
 @app.put("/api/remotes/{rid}/instances/{instance_id}/setup/keepalive", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_integration_setup_keepalive(rid: str, instance_id: str):
+    _ensure_instance_idle(instance_id, allow_setup=True)
+    _assert_setup_owner(instance_id,rid)
     remote, _, driver_id = _integration_setup_target(rid, instance_id)
-    return _integration_setup_response(_setup_service().keepalive(remote, driver_id))
+    data = _setup_service().keepalive(remote, driver_id)
+    if not isinstance(data,dict) or not data.get("state"):
+        data = _setup_service().status(remote,driver_id)
+    _touch_setup_lease(instance_id,rid,data)
+    return _integration_setup_response(data)
 
 
 @app.delete("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
 @serialize_allocation
 def api_integration_setup_abort(rid: str, instance_id: str):
-    _ensure_instance_idle(instance_id)
+    _ensure_instance_idle(instance_id, allow_setup=True)
+    _assert_setup_owner(instance_id,rid)
     remote, rec, driver_id = _integration_setup_target(rid, instance_id)
-    return _integration_setup_response(_setup_service().abort(remote, rec, driver_id))
+    data = _setup_service().abort(remote, rec, driver_id)
+    _touch_setup_lease(instance_id,rid,{"state":"ABORTED"})
+    return _integration_setup_response(data)
 
 
 def _verify_restored_container(container, previous, job):
@@ -4235,7 +4272,7 @@ def api_create_update_batch(body: BatchUpdateBody):
     for row in body.items:
         rec = records.get(row.instance_id)
         update = current.get(row.instance_id) or {}
-        if not rec or not update.get("update_available") or update.get("latest_version") != row.version:
+        if not rec or not update.get("update_available") or update.get("latest_version") != row.version or update.get("blocked"):
             raise HTTPException(409, "Update availability changed; refresh and review again")
         _ensure_instance_idle(row.instance_id)
         selections.append({"instance_id": row.instance_id, "name": rec.get("label") or row.instance_id,
@@ -5441,6 +5478,333 @@ def api_instance_presentation(instance_id: str, body: PresentationBody):
     return {"settings":value,"label":rec["label"]}
 
 
+# ---- compatibility, duplication, repair, diagnostics and stream -----------------
+
+_setup_leases = {}
+_setup_leases_lock = threading.RLock()
+
+
+def _setup_lease_active(iid):
+    with _setup_leases_lock:
+        row = _setup_leases.get(iid)
+        if row and row["expires"] > time.monotonic():
+            return True
+        _setup_leases.pop(iid,None)
+        return False
+
+
+def _assert_setup_owner(iid,rid):
+    with _setup_leases_lock:
+        if _setup_lease_active(iid) and _setup_leases[iid]["remote"] != rid:
+            raise HTTPException(409,"Setup is active on another Remote")
+
+
+def _touch_setup_lease(iid,rid,data):
+    if not isinstance(data,dict):
+        return
+    with _setup_leases_lock:
+        state = data.get("state")
+        if state in ("NEW","SETUP","WAIT_USER_ACTION"):
+            _assert_setup_owner(iid,rid)
+            _setup_leases[iid]={"remote":rid,"expires":time.monotonic()+180}
+        elif state in ("OK","ERROR","ABORTED","CANCELLED") and _setup_leases.get(iid,{}).get("remote")==rid:
+            _setup_leases.pop(iid,None)
+
+
+class CompatibilityBody(BaseModel):
+    integration_id: str | None = None
+    repository: str | None = None
+    version: str = "latest"
+    port: int | None = None
+    additional: bool = False
+    archive_bytes: int | None = None
+
+
+@app.post("/api/install/preflight", dependencies=[Depends(require_token)])
+def api_install_compatibility(body: CompatibilityBody):
+    checks = []
+    def add(key,status,message):
+        checks.append({"key":key,"status":status,"message":message})
+    host = _host_platform()
+    add("architecture","ok",f"Host architecture: {host}")
+    free = shutil.disk_usage(DATA_DIR).free
+    add("storage","error" if free < 128*1024*1024 or body.archive_bytes and free < body.archive_bytes*3 else "warning" if free < 2*1024**3 else "ok",
+        f"Installer data filesystem: {free//(1024**2)} MiB free; build/image extraction may require more space")
+    available = docker_available()
+    add("docker","ok" if available else "error","Docker daemon available" if available else "Docker daemon unavailable")
+    if available:
+        try:
+            root = get_docker().info().get("DockerRootDir")
+            if root and Path(root).is_dir():
+                disk = shutil.disk_usage(root).free
+                add("docker_storage","error" if disk < 128*1024**2 else "warning" if disk < 2*1024**3 else "ok",f"Docker filesystem: {disk//(1024**2)} MiB free")
+        except Exception:
+            add("docker_storage","unknown","Docker storage capacity could not be verified")
+    try:
+        port = resolve_port(body.port, None if body.additional else body.integration_id)
+        add("port","ok",f"Port {port} is currently available or reserved by the target instance")
+    except HTTPException as exc:
+        add("port","error",str(exc.detail))
+    if body.archive_bytes is not None:
+        add("archive","unknown","Archive executable architecture and package compatibility are checked during extraction; the archive has not yet been uploaded")
+    else:
+        entry = resolve_integration_entry(body.integration_id) if body.integration_id else None
+        if entry is None and body.repository:
+            entry={"id":"preflight","repository":normalize_repository_url(body.repository),"custom":True,"external_runtime":{"force_source_build":True}}
+        if entry is None:
+            add("source","error","Integration source could not be resolved")
+        else:
+            entry,_ = _apply_saved_build_profile(entry,body.integration_id or entry["id"])
+            version = validate_git_ref(body.version)
+            profile = external_runtime_profile(entry)
+            image = image_candidate_for_entry(entry,version)
+            usable = False
+            if image and available:
+                try:
+                    manifest = get_docker().images.get_registry_data(image)
+                    usable = bool(manifest.has_platform(host))
+                    add("image","ok" if usable else "warning",f"{image}: "+("compatible platform available" if usable else "host platform not advertised; source build may be required"))
+                except Exception:
+                    add("image","warning","Prebuilt image could not be verified; source build fallback may be required")
+            if not image:
+                add("image","warning","No matching prebuilt image configured; building from source")
+            if not usable:
+                git = shutil.which("git")
+                add("git","ok" if git else "error","Git available" if git else "Git is required for source builds")
+                add("build","ok" if shutil.which("nixpacks") else "warning","Nixpacks available for automatic builds" if shutil.which("nixpacks") else "Nixpacks unavailable; repository Dockerfile or supported built-in recipe required")
+                add("dependencies","unknown","Repository dependencies, base images and build instructions are verified by the actual source build")
+            wanted = (entry.get("build_profile") or {}).get("platform")
+            if wanted and wanted != host:
+                add("platform","warning",f"Build requests {wanted}; emulation/runtime compatibility must be verified")
+    return {"ok":not any(x["status"]=="error" for x in checks),"checks":checks,"port":locals().get("port")}
+
+
+class DuplicateBody(BaseModel):
+    port: int | None = None
+    copy_config: bool = False
+    copy_environment: bool = False
+    copy_version: bool = True
+    copy_policy: bool = False
+
+
+def _duplicate_worker(rec,entry,iid,ordinal,port,body,job,source_job):
+    try:
+        # Config copying is permitted only from a stopped instance. New
+        # instances have their own storage and driver identifier.
+        original = CONFIG_DIR / rec["id"]
+        def prepare():
+            if body.copy_config and original.exists():
+                if original.is_symlink():
+                    raise RuntimeError("Source configuration root is a symlink")
+                target=CONFIG_DIR/iid
+                if target.is_symlink():
+                    raise RuntimeError("Destination configuration root is a symlink")
+                shutil.copytree(original,target,dirs_exist_ok=True,symlinks=True)
+        version = rec.get("version") or "latest" if body.copy_version else "latest"
+        env = dict(rec.get("env") or {}) if body.copy_environment else {}
+        job.redact = tuple(env.values())
+        do_install(entry,iid,ordinal,port,env,job,version,reuse=False,
+                   selection=version_selection(rec) if body.copy_version else "latest",
+                   prepare_change=prepare if body.copy_config else None)
+        if job.status=="success" and body.copy_policy:
+            with _state_lock:
+                state=load_state()
+                target=state["integrations"][iid]
+                target["update_policy"]=rec.get("update_policy")
+                target["auto_update"]=bool(rec.get("auto_update"))
+                target["update_controls"]=rec.get("update_controls")
+                save_state(state)
+    except Exception as exc:
+        job.finish("error",f"Duplication failed: {exc}")
+    finally:
+        source_job.finish("success" if job.status=="success" else "error","Duplication completed" if job.status=="success" else "Duplication failed")
+
+
+@app.post("/api/instances/{instance_id}/duplicate", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_duplicate_instance(instance_id: str,body: DuplicateBody):
+    _ensure_instance_idle(instance_id)
+    rec=_installed_record(instance_id)
+    entry=entry_from_record(rec)
+    if not is_installable(entry):
+        raise HTTPException(409,"This instance has no rebuildable source repository")
+    if body.copy_config:
+        container=_owned_container(instance_id,required=False)
+        if container and container.status not in ("created","exited"):
+            raise HTTPException(409,"Stop the source integration before copying its configuration")
+    integration_id=rec.get("integration_id") or instance_id
+    iid,ordinal=next_instance_id(integration_id)
+    used={r.get("driver_id") for r in load_state()["integrations"].values()}
+    while instance_driver_id(entry_base_driver_id(entry),ordinal) in used:
+        ordinal+=1
+        iid=f"{integration_id}-i{ordinal}"
+    port=resolve_port(body.port,iid)
+    source_job=new_job("duplicate-source",instance_id,rec.get("port"))
+    try:
+        job=new_job("duplicate",iid,port)
+    except Exception:
+        source_job.finish("error","Duplicate reservation failed")
+        raise
+    threading.Thread(target=_duplicate_worker,args=(rec,entry,iid,ordinal,port,body,job,source_job),daemon=True).start()
+    return {"job_id":job.id,"instance_id":iid}
+
+
+@app.get("/api/registration-repair", dependencies=[Depends(require_token)])
+def api_registration_repair():
+    records=load_state()["integrations"]
+    known={r.get("driver_id") for r in records.values()}
+    remotes=load_remotes().get("remotes",{})
+    snapshot=_snapshot_value("remotes",{}) or {}
+    rows=[]
+    for rid,remote in remotes.items():
+        state=snapshot.get(rid,{})
+        if state.get("identity")!=_remote_identity(remote):
+            continue
+        for driver in state.get("drivers",[]):
+            if not isinstance(driver,dict) or str(driver.get("driver_type") or "").upper()!="EXTERNAL" or driver.get("driver_id") in known:
+                continue
+            # External driver not matched to installed inventory may legitimately
+            # be hosted elsewhere. It is an unmatched registration, not proof
+            # of ownership by this installer.
+            rows.append({"remote_id":rid,"remote_name":remote.get("name") or rid,
+                         "driver_id":driver.get("driver_id"),"name":driver.get("name"),
+                         "driver_url":scrub(driver.get("driver_url")),"driver_state":driver.get("driver_state"),
+                         "stale":not state.get("reachable"),"registration_etag":registration_etag(driver)})
+    return _integration_setup_response({"unmatched":rows})
+
+
+class OrphanRepairBody(BaseModel):
+    registration_etag: str
+    acknowledge_dependencies: bool=False
+
+
+@app.post("/api/remotes/{rid}/drivers/{driver_id}/remove-unmatched", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_remove_unmatched(rid: str,driver_id: str,body: OrphanRepairBody):
+    _ensure_system_idle()
+    if any(r.get("driver_id")==driver_id for r in load_state()["integrations"].values()):
+        raise HTTPException(409,"Driver now matches an installed instance; refresh")
+    remote=_get_remote_or_404(rid)
+    driver=CoreRead(remote_request,remote).driver(driver_id)
+    if not driver or str(driver.get("driver_type") or "").upper()!="EXTERNAL" or registration_etag(driver)!=body.registration_etag:
+        raise HTTPException(409,"External registration changed; refresh")
+    return api_remotes_unregister(rid,driver_id,body.acknowledge_dependencies)
+
+
+def _known_secrets():
+    values=[]
+    def visit(data):
+        if isinstance(data,dict):
+            for k,v in data.items():
+                if isinstance(v,str) and re.search(r"password|secret|token|key|pin|webhook|credential",str(k),re.I):
+                    values.append(v)
+                elif isinstance(v,(dict,list)):
+                    visit(v)
+        elif isinstance(data,list):
+            for v in data: visit(v)
+    for data in (load_settings(),load_remotes(),load_alert_settings(),_backup_destination(),_backup_schedule()):
+        visit(data)
+    values.extend(REPO_CREDENTIALS.load().values())
+    for rec in load_state()["integrations"].values():
+        values.extend((rec.get("env") or {}).values())
+    return values
+
+
+@app.get("/api/support-bundle", dependencies=[Depends(require_token)])
+def api_support_bundle(instance_id: str | None=None, include_logs: bool=False):
+    records=load_state()["integrations"]
+    if instance_id:
+        _installed_record(instance_id)
+        records={instance_id:records[instance_id]}
+    if len(records)>100:
+        raise HTTPException(400,"Select an integration to bound bundle size")
+    fields=("id","integration_id","name","label","version","image","image_id","source_commit","source","port","driver_id","advanced_runtime","update_policy","update_controls")
+    sections={"host":{"installer_version":APP_VERSION,"python":platform.python_version(),"architecture":platform.machine(),
+                       "disk_free":shutil.disk_usage(DATA_DIR).free},
+              "integrations":[{k:r.get(k) for k in fields} for r in records.values()],
+              "registrations":{iid:rs for iid,rs in api_registrations().items() if iid in records},
+              "runtime":{iid:r for iid,r in _snapshot_value("runtime",{}).items() if iid in records},
+              "operations":[{k:v for k,v in j.items() if k!="lines"} | ({"lines":j.get("lines",[])[-50:]} if include_logs else {})
+                            for j in api_jobs()[-100:] if not instance_id or j["integration_id"]==instance_id]}
+    if include_logs:
+        sections["logs"]={}
+    sections["containers"]={}
+    for iid in records:
+        try:
+            container=_owned_container(iid,required=False)
+            if container:
+                sections["containers"][iid]=inspection(container,False)
+                if include_logs:
+                    sections["logs"][iid]=container.logs(tail=200,timestamps=True).decode("utf-8","replace")[-128*1024:]
+        except Exception as exc:
+            sections["containers"][iid]={"error":type(exc).__name__}
+    if include_logs:
+        sections["activity"]=load_events(200)
+    data=support_zip(sections,_known_secrets())
+    return Response(data,media_type="application/zip",headers={"Content-Disposition":'attachment; filename="uc-support.zip"',"Cache-Control":"no-store"})
+
+
+@app.get("/api/stream", dependencies=[Depends(require_token)])
+async def api_dashboard_stream(request: Request):
+    async def stream():
+        old={}
+        while not await request.is_disconnected():
+            try:
+                # Read cached dashboard data and persisted job progress, never
+                # query a Remote or Docker from a browser event stream.
+                data=await asyncio.to_thread(api_dashboard)
+                jobs=await asyncio.to_thread(api_jobs)
+                for key,value in (("dashboard",data),("jobs",jobs)):
+                    payload=json.dumps(value,separators=(",",":"),default=str)
+                    signature=hashlib.sha256(payload.encode()).digest()
+                    if old.get(key)!=signature:
+                        old[key]=signature
+                        yield "event: "+key+"\ndata: "+payload+"\n\n"
+                yield ": heartbeat\n\n"
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                yield "event: unavailable\ndata: {}\n\n"
+            await asyncio.sleep(2)
+    return StreamingResponse(stream(),media_type="text/event-stream",
+        headers={"Cache-Control":"no-store","X-Accel-Buffering":"no"})
+
+
+@app.middleware("http")
+async def protect_api_mutations(request: Request, call_next):
+    path=request.url.path
+    unsafe=path.startswith("/api/") and request.method not in ("GET","HEAD","OPTIONS")
+    if unsafe:
+        origin=request.headers.get("origin")
+        # Browser same-origin writes only; command-line Bearer clients do not
+        # supply Origin. Query-string tokens are read-only legacy compatibility.
+        if request.headers.get("sec-fetch-site")=="cross-site" or (origin and (urllib.parse.urlsplit(origin).scheme not in ("http","https") or urllib.parse.urlsplit(origin).netloc.lower()!=request.headers.get("host","").lower())):
+            return JSONResponse({"detail":"Cross-origin mutation rejected"},status_code=403)
+        if token_val() and not request.headers.get("authorization"):
+            return JSONResponse({"detail":"Mutations require Bearer authentication"},status_code=401)
+    response=await call_next(request)
+    if path.startswith("/api/"):
+        response.headers["Cache-Control"]="no-store"
+        response.headers["X-Content-Type-Options"]="nosniff"
+        response.headers["Referrer-Policy"]="no-referrer"
+    if unsafe:
+        # Store only route pattern, outcome and time, never request bodies,
+        # authorization headers or query strings.
+        route=request.scope.get("route")
+        template=getattr(route,"path",None) or "/api/unknown"
+        try:
+            with _events_lock:
+                path=DATA_DIR/"audit.jsonl"
+                fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_APPEND|os.O_NOFOLLOW,0o600)
+                with os.fdopen(fd,"a") as out:
+                    out.write(json.dumps({"ts":datetime.now(timezone.utc).isoformat(),"method":request.method,"route":template,"status":response.status_code})+"\n")
+                if path.stat().st_size>2*1024*1024:
+                    path.write_text("\n".join(path.read_text().splitlines()[-2000:])+"\n")
+        except Exception:
+            pass
+    return response
+
+
 # ---- comprehensive health overview ------------------------------------------
 
 
@@ -5842,7 +6206,7 @@ def api_prune(options: PruneOptions | None = None) -> dict[str, Any]:
         raise HTTPException(503, "Docker is not available")
     client = get_docker()
     in_use = {rec.get("image") for rec in load_state()["integrations"].values()}
-    protected_ids = {rec.get("image_id") for rec in load_state()["integrations"].values()} | {d.get("image_id") for d in _operations().deployments()}
+    protected_ids = {rec.get("image_id") for rec in load_state()["integrations"].values()} | {d.get("image_id") for d in _operations().deployments() if (SNAPSHOT_DIR / d["instance_id"] / d["snapshot"]).is_file()}
     removed: list[str] = []
     reclaimed = 0
     if options.unused_local:
@@ -6292,7 +6656,8 @@ def api_updates():
     data = _snapshot_value("updates", {})
     return {iid:row for iid,rec in load_state()["integrations"].items()
             if (row:=data.get(iid)) and row.get("installed_version")== (rec.get("version") or "latest")
-            and row.get("policy_mode")==update_policy(rec).get("mode")}
+            and row.get("policy_mode")==update_policy(rec).get("mode")
+            and (row.get("controls") or {})==(rec.get("update_controls") or {})}
 
 
 @app.get("/api/registrations", dependencies=[Depends(require_token)])
