@@ -65,6 +65,8 @@ from installer_services.entities import CoreRead, dependencies, command_definiti
 from installer_services.management import matrix, validate_web_ui, discover_web_ui, ReleaseNotes, registration_etag
 from installer_services.batch import Batch
 from installer_services.monitoring import History, DEFAULT_POLICY, normalize_policy
+from installer_services.operations_store import OperationsStore
+from installer_services.remaining import build_profile, update_controls, apply_exclusions, presentation, scrub, support_zip
 from installer_services.advanced import (normalize_runtime, docker_options, managed_mounts, config_files,
     read_config, write_config, validate_text, tree_size, inspection, instance_name)
 from installer_services.repository_auth import RepositoryCredentials, repo_key
@@ -1455,18 +1457,30 @@ class Job:
         self.created = time.time()
         self.updated = time.time()
         self._lock = threading.Lock()
+        self.persistent = False
+        self.source_commit = None
+        self.channel_digest = None
+
+    def persist(self):
+        if self.persistent:
+            try:
+                _operations().save_job(self.to_dict())
+            except Exception:
+                pass
 
     def stage(self, percent: int, phase: str) -> None:
         with self._lock:
             self.progress = max(self.progress, percent)
             self.phase = phase
             self.updated = time.time()
+        self.persist()
 
     def log(self, line: str) -> None:
         with self._lock:
-            self.lines.append(line.rstrip("\n"))
+            self.lines.append(scrub(line.rstrip("\n"), getattr(self, "redact", ())))
             self.lines = self.lines[-500:]
             self.updated = time.time()
+        self.persist()
 
     def finish(self, status: str, line: str | None = None) -> None:
         if line:
@@ -1477,6 +1491,7 @@ class Job:
             if status == "success":
                 self.progress = 100
             self.updated = time.time()
+        self.persist()
         _request_snapshots("runtime", "stats", "remotes", "updates", "overview")
 
     def to_dict(self) -> dict[str, Any]:
@@ -1491,6 +1506,7 @@ class Job:
                 "phase": self.phase,
                 "created": self.created,
                 "updated": self.updated,
+                "port": self.port,
             }
 
 
@@ -1516,11 +1532,13 @@ def new_job(kind: str, integration_id: str, port: int | None = None) -> Job:
         raise HTTPException(409, "Deployment recovery is required; open Connection diagnostics")
     job = Job(kind, integration_id)
     job.port = port
+    job.persistent = True
     with _jobs_lock:
         if any(j.kind == "update" and j.integration_id == "self" and j.status == "running" for j in JOBS.values()):
             raise HTTPException(409, "Installer update in progress")
         if any(j.integration_id == integration_id and j.status == "running" for j in JOBS.values()):
             raise HTTPException(409, "An operation is already running for this instance")
+        _operations().save_job(job.to_dict())
         JOBS[job.id] = job
         # keep the map from growing unbounded
         if len(JOBS) > 100:
@@ -1528,6 +1546,79 @@ def new_job(kind: str, integration_id: str, port: int | None = None) -> Job:
             for j in oldest:
                 JOBS.pop(j.id, None)
     return job
+
+
+def _operations():
+    return OperationsStore(DATA_DIR)
+
+
+import queue as _queue_module
+_job_queue = _queue_module.Queue()
+
+
+def _enqueue(job, recipe):
+    try:
+        job.redact = tuple((recipe.get("env") or {}).values())
+        _operations().save_job(job.to_dict(), recipe)
+        _job_queue.put(job.id)
+    except Exception:
+        job.finish("error", "Could not persist queued operation")
+        raise HTTPException(503, "Could not persist queued operation")
+
+
+def _recover_queued_jobs():
+    for row in _operations().recover():
+        job = Job(row["kind"], row["integration_id"])
+        job.id = row["id"]
+        job.port = row.get("port")
+        job.created = row["created"]
+        job.lines = row.get("lines", [])
+        job.persistent = True
+        with _jobs_lock:
+            JOBS[job.id] = job
+        _job_queue.put(job.id)
+
+
+def _queue_worker():
+    _startup_ready.wait()
+    while True:
+        identity = _job_queue.get()
+        job = JOBS.get(identity)
+        try:
+            if not job or job.status != "running":
+                continue
+            recipe = _operations().claim(identity)
+            if not recipe:
+                job.finish("error", "Queued recipe unavailable")
+                continue
+            job.redact = tuple((recipe.get("env") or {}).values())
+            iid = job.integration_id
+            if _deployment_pending(iid):
+                raise RuntimeError("Deployment recovery required")
+            if recipe["action"] == "install":
+                if not _port_free(recipe["port"], exclude=iid):
+                    raise RuntimeError("Queued port is no longer available")
+                do_install(recipe["entry"], iid, recipe["ordinal"], recipe["port"],
+                           recipe["env"], job, recipe["version"], recipe["reuse"])
+            else:
+                rec = _installed_record(iid)
+                if rec.get("updated_at") != recipe.get("expected"):
+                    raise RuntimeError("Instance changed since operation was queued")
+                if recipe["action"] == "rebuild":
+                    do_rebuild(rec, job, recipe["version"], recipe["preserve"])
+                elif recipe["action"] == "config":
+                    if not _port_free(recipe["port"], exclude=iid):
+                        raise RuntimeError("Queued port is no longer available")
+                    do_reconfigure(rec, recipe["port"], recipe["env"], job)
+                else:
+                    raise RuntimeError("Unsupported queued operation")
+            if job.status == "running":
+                job.finish("error", "Queued worker returned without an outcome")
+        except Exception as exc:
+            if job:
+                job.finish("error", f"Queued operation failed: {exc}")
+        finally:
+            _job_queue.task_done()
 
 
 # ---- install / recreate work (runs in a worker thread) ---------------------
@@ -2557,7 +2648,7 @@ def require_token(authorization: str | None = Header(default=None),
     if authorization and authorization.lower().startswith("bearer "):
         supplied = authorization[7:].strip()
     supplied = supplied or token
-    if supplied != tok:
+    if not supplied or not secrets.compare_digest(supplied.encode(), tok.encode()):
         raise HTTPException(status_code=401, detail="Invalid or missing token")
 
 
@@ -2845,11 +2936,7 @@ def api_custom_repository_install(body: CustomRepositoryInstallBody) -> dict[str
     instance_id, ordinal = next_instance_id(integration_id)
     port = resolve_port(body.port, instance_id=instance_id)
     job = new_job("custom-install", instance_id, port)
-    threading.Thread(
-        target=do_install,
-        args=(entry, instance_id, ordinal, port, body.env, job, version, ordinal > 1),
-        daemon=True,
-    ).start()
+    _enqueue(job, {"action":"install","entry":entry,"ordinal":ordinal,"port":port,"env":body.env,"version":version,"reuse":ordinal>1})
     return {"job_id": job.id, "instance_id": instance_id, "integration_id": integration_id}
 
 
@@ -2866,11 +2953,7 @@ def api_install(integration_id: str, body: InstallBody) -> dict[str, str]:
         raise HTTPException(503, "Docker is not available")
     port = resolve_port(body.port, instance_id=integration_id)
     job = new_job("install", integration_id, port)
-    threading.Thread(
-        target=do_install,
-        args=(entry, integration_id, 1, port, body.env, job, body.version or "latest"),
-        daemon=True,
-    ).start()
+    _enqueue(job, {"action":"install","entry":entry,"ordinal":1,"port":port,"env":body.env,"version":body.version or "latest","reuse":False})
     return {"job_id": job.id, "instance_id": integration_id}
 
 
@@ -2888,11 +2971,7 @@ def api_add_instance(integration_id: str, body: InstallBody) -> dict[str, str]:
     instance_id, ordinal = next_instance_id(integration_id)
     port = resolve_port(body.port, instance_id=instance_id)
     job = new_job("install", instance_id, port)
-    threading.Thread(
-        target=do_install,
-        args=(entry, instance_id, ordinal, port, body.env, job, body.version or "latest", True),
-        daemon=True,
-    ).start()
+    _enqueue(job, {"action":"install","entry":entry,"ordinal":ordinal,"port":port,"env":body.env,"version":body.version or "latest","reuse":True})
     return {"job_id": job.id, "instance_id": instance_id}
 
 
@@ -2906,7 +2985,7 @@ def api_config(instance_id: str, body: ConfigBody) -> dict[str, str]:
         raise HTTPException(503, "Docker is not available")
     port = resolve_port(body.port or int(rec.get("port") or 0), instance_id=instance_id)
     job = new_job("reconfigure", instance_id, port)
-    threading.Thread(target=do_reconfigure, args=(rec, port, body.env, job), daemon=True).start()
+    _enqueue(job, {"action":"config","port":port,"env":body.env,"expected":rec.get("updated_at")})
     return {"job_id": job.id}
 
 
@@ -2919,7 +2998,7 @@ def api_rebuild(instance_id: str, body: RebuildBody) -> dict[str, str]:
     if not docker_available():
         raise HTTPException(503, "Docker is not available")
     job = new_job("rebuild", instance_id, int(rec["port"]))
-    threading.Thread(target=do_rebuild, args=(rec, job, body.version, body.preserve_selection), daemon=True).start()
+    _enqueue(job, {"action":"rebuild","version":body.version,"preserve":body.preserve_selection,"expected":rec.get("updated_at")})
     return {"job_id": job.id}
 
 
@@ -2952,14 +3031,20 @@ def api_auto_update(instance_id: str, body: AutoUpdateBody) -> dict[str, Any]:
 def api_jobs() -> list[dict[str, Any]]:
     with _jobs_lock:
         jobs = sorted(JOBS.values(), key=lambda j: j.created)
-    return [j.to_dict() for j in jobs]
+    live = {j.id:j.to_dict() for j in jobs}
+    for row in _operations().jobs():
+        live.setdefault(row["id"], row)
+    return sorted(live.values(), key=lambda row:row["created"])
 
 
 @app.get("/api/jobs/{job_id}", dependencies=[Depends(require_token)])
 def api_job(job_id: str) -> dict[str, Any]:
     job = JOBS.get(job_id)
     if job is None:
-        raise HTTPException(404, "Unknown job")
+        archived = _operations().get_job(job_id)
+        if archived is None:
+            raise HTTPException(404, "Unknown job")
+        return archived
     return job.to_dict()
 
 
@@ -6088,6 +6173,7 @@ def _startup_reconcile():
                 except Exception as exc:
                     record_event("error", iid, f"Deployment recovery incomplete ({type(exc).__name__}); retry from diagnostics")
             reconcile_state()
+            _recover_queued_jobs()
     except Exception as exc:
         record_event("error", None, f"Startup recovery failed ({type(exc).__name__})")
     finally:
@@ -6099,6 +6185,7 @@ if os.environ.get("UC_INSTALLER_DISABLE_BACKGROUND") != "1":
     _start_snapshot_workers()
     threading.Thread(target=_alert_monitor, daemon=True).start()
     threading.Thread(target=_p2_monitor, daemon=True).start()
+    threading.Thread(target=_queue_worker, daemon=True).start()
 
 if __name__ == "__main__":
     import uvicorn
