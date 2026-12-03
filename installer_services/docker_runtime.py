@@ -114,6 +114,15 @@ def _verify_container_started(
     ``status=running, restarts=4``. Stability is now measured by an unchanged
     restart count plus a listening TCP socket.
     """
+    container.reload()
+    healthcheck = (container.attrs.get("Config", {}).get("Healthcheck") or {})
+    if healthcheck.get("Test") and healthcheck["Test"] != ["NONE"]:
+        # Docker defaults to a 30-second interval. Give real health checks a
+        # chance to run instead of treating "starting" as permanent failure.
+        interval = (healthcheck.get("Interval") or 30_000_000_000) / 1e9
+        start_period = (healthcheck.get("StartPeriod") or 0) / 1e9
+        probe_timeout = (healthcheck.get("Timeout") or 30_000_000_000) / 1e9
+        timeout = max(timeout, min(120, start_period + 2 * interval + probe_timeout))
     deadline = time.time() + timeout
     stable_since: float | None = None
     last_status = "created"

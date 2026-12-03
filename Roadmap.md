@@ -34,7 +34,7 @@ All items below are proposals, not claims of completed implementation. Existing 
 ## 3. Updates and rollback
 
 - [ ] **Update history and rollback** — Maintain previous deployment versions, image digests, source commits and configuration snapshots. Display the active deployment, retained previous images and archived deployments, with rollback actions where available.
-- [ ] **Transactional updates** — Extend existing container replacement rollback to include persistent configuration snapshots, application-level startup verification and Remote connectivity validation.
+- [x] **Transactional updates** — Extend existing container replacement rollback to include persistent configuration snapshots, application-level startup verification and Remote connectivity validation.
 - [ ] **Release notes** — Display GitHub release notes directly in the Updates tab, including breaking changes, links to commits and published release dates.
 - [ ] **Update all** — Select multiple updates, review target versions and run them sequentially or with configurable concurrency. Allow stopping the batch when an update fails.
 - [ ] **Custom update channels** — In addition to stable and pre-release channels, allow tracking Git branches, commit SHAs and custom Docker image tags.
@@ -44,7 +44,7 @@ All items below are proposals, not claims of completed implementation. Existing 
 
 - [ ] **Historical resource monitoring** — Store CPU, RAM, network I/O, uptime, restart count and health history per integration. Present historical metrics in charts, such as a 24-hour memory usage comparison across integrations.
 - [ ] **Automatic recovery policies** — Configure recovery actions for unhealthy containers, failed Integration API handshakes or repeated Remote connection failures. Include retry limits, exponential backoff and crash-loop protection.
-- [ ] **Integration connection diagnostics** — Diagnose individual communication layers instead of relying exclusively on Docker container status:
+- [x] **Integration connection diagnostics** — Diagnose individual communication layers instead of relying exclusively on Docker container status:
   1. Docker container state
   2. TCP listener reachability
   3. Integration WebSocket handshake
@@ -95,31 +95,46 @@ All items below are proposals, not claims of completed implementation. Existing 
 
 ## 8. Backend and architecture improvements
 
-- [ ] **Modularize `uc_installer.py`** — Separate registry, Docker, Remote API, setup, updates and backup services.
+- [x] **Modularize `uc_installer.py`** — Separate registry, Docker, Remote API, setup, updates and backup services.
 - [ ] **SQLite persistence** — Introduce transactional state storage for deployment history, metrics and operation history.
 - [ ] **Server-Sent Events (SSE)** — Push dashboard changes, job progress and connection states instead of relying on frequent polling.
 - [ ] **Persistent job queue** — Recover queued operations after installer restarts.
 - [ ] **Per-instance operation locks** — Prevent conflicting rebuild, update, setup and lifecycle operations.
-- [ ] **Automated CI testing** — Catch missing functions, broken API endpoints and frontend regressions before deployment.
+- [x] **Automated CI testing** — Catch missing functions, broken API endpoints and frontend regressions before deployment.
 - [ ] **Browser integration tests** — Test installation, registration, configuration and updates end to end using mocked Remotes.
 - [ ] **Security hardening** — Improve secret storage, session authentication, CSRF protection and audit logging.
 
 ## Recommended implementation priorities
 
-| Priority | Feature |
-| --- | --- |
-| P0 | Backend modularization and automated regression testing |
-| P0 | Transactional updates and configuration rollback |
-| P0 | Real integration connectivity diagnostics |
-| P1 | Unified installation wizard |
-| P1 | Remote registration matrix |
-| P1 | Entity explorer and dependency analysis |
-| P1 | Integration Web UI access |
-| P1 | Release notes and Update all |
-| P2 | Historical monitoring and automatic recovery |
-| P2 | Scheduled backups and disaster recovery |
-| P2 | Advanced container configuration |
-| P3 | Deployment templates |
+| Priority | Feature | Status |
+| --- | --- | --- |
+| P0 | Backend modularization and automated regression testing | Implemented |
+| P0 | Transactional updates and configuration rollback | Implemented |
+| P0 | Real integration connectivity diagnostics | Implemented |
+| P1 | Unified installation wizard | Planned |
+| P1 | Remote registration matrix | Planned |
+| P1 | Entity explorer and dependency analysis | Planned |
+| P1 | Integration Web UI access | Planned |
+| P1 | Release notes and Update all | Planned |
+| P2 | Historical monitoring and automatic recovery | Planned |
+| P2 | Scheduled backups and disaster recovery | Planned |
+| P2 | Advanced container configuration | Planned |
+| P3 | Deployment templates | Planned |
+
+### P0 verification
+
+- Backend services are separated into `installer_services/`; the main file
+  retains API wiring, shared application state and orchestration.
+- Regression CI covers real service imports, API routes, protocol traffic,
+  transactional failures, persistent configuration restoration and recovery.
+- Docker-backed smoke coverage exercises a candidate that listens successfully
+  but fails the UC protocol and must be rolled back.
+- Physical Remote validation remains a deployment acceptance check. Mocked
+  Core API tests do not imply that every driver or firmware has been tested
+  on hardware.
+- Automatic rollback is implemented. Retained version history and manual
+  historical rollback, scheduled snapshots and advanced browser E2E tests
+  remain separate planned features.
 
 Other proposed items remain in scope even when not individually assigned a priority.
 

@@ -209,6 +209,7 @@ class RemoteConnectivity:
         driver_id = row["driver_id"]
         path = driver_path(driver_id)
         deadline = time.monotonic() + timeout
+        reconnect_after = time.monotonic() + 3
         patched = False
         expected_version = row.get("version") if rollback else expected_version
         while True:
@@ -253,6 +254,13 @@ class RemoteConnectivity:
                     raise RuntimeError(f"Remote {rid}: active driver reports a different version")
             elif time.monotonic() >= deadline:
                 raise RuntimeError(f"Remote {rid}: previously active driver did not reconnect")
+            elif not patched and time.monotonic() >= reconnect_after:
+                # A Remote may retain a disconnected session after replacement.
+                # PATCH the same URL to reconnect without deleting its instances.
+                response = self.request(remote, "PATCH", path,
+                                        json_body={"driver_url": expected}, timeout=15)
+                response.raise_for_status()
+                patched = True
             time.sleep(1)
 
     def verify(self, baseline, job, rollback=False, timeout=30, expected_version=None):

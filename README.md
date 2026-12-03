@@ -220,6 +220,53 @@ Markdown is displayed as plain text; unsupported fields or images may require
 the Remote web configurator. Keep-alive is used when the Remote advertises a
 session lease.
 
+### Transactional integration deployments
+
+Installation, rebuilds, version changes, automatic updates and container
+reconfiguration now use the same journaled deployment coordinator.
+
+1. Capture live matching Remote registrations and determine whether any setup
+   session is running. Defer replacement if a known registered Remote cannot
+   be reached.
+2. Stop the previous container without deleting it. Snapshot both its
+   configuration and persistent runtime data directories, preserving file modes,
+   ownership and symbolic links.
+3. Start the replacement with the same instance and driver identity.
+4. Verify stable Docker startup, the TCP listener, Docker HEALTHCHECK when
+   configured, and the Unfolded Circle Integration API authentication/version
+   exchange over WebSocket.
+5. Check matching Remote registrations and previously active driver connections.
+   Update registration URLs only with PATCH, not unregister/re-register.
+6. Commit installed metadata and remove the old container only after verification.
+
+On failure, the installer removes the candidate, restores the exact previous
+container by Docker ID, restores persistent files and installed state, and
+reverts changed Remote registration URLs. A private journal in
+`<data-dir>/deployment-journal/` supports recovery after an installer restart.
+Recovery is attempted at startup; if it cannot complete, the dashboard displays
+a recovery notice. Select the affected integration and use **Retry deployment
+recovery**. Conflicting operations and maintenance are blocked until recovery.
+
+Snapshots are temporary rollback data, not a retained deployment history or
+scheduled backup. Large persistent data directories require sufficient free disk
+space. Backups and archive imports require a security-patched Python version
+with `tarfile.data_filter`.
+
+### Connection diagnostics
+
+Open **Installed → Integration details → Management → Connection diagnostics**.
+The live check displays Docker state, TCP reachability, the WebSocket protocol
+probe, and registration plus driver connection state for each configured Remote.
+Idle/standby, setup required, unknown, authentication required and disconnected
+states are distinguished from verified active connections.
+
+The installer does not read Remote-stored integration authentication tokens.
+A driver that requests authentication is reported as such, rather than marked
+as verified. A previously active Remote can confirm authenticated connectivity;
+a header-authenticated replacement without an active Remote is refused because
+it cannot be validated. Remotes not known to be registered that are offline
+cannot be checked; they are reported as unknown, not as successful checks.
+
 ## Notifications
 
 Webhook notifications can be enabled per event category.
@@ -321,6 +368,28 @@ The installer controls Docker and should be treated as a privileged administrati
 - Use a reverse proxy with HTTPS for remote access
 - Protect the installer data directory because it can contain remote credentials and integration secrets
 
+## Development and regression tests
+
+The FastAPI application remains in `uc_installer.py`; backend services live in
+`installer_services/` and can be tested independently. Registry and version
+lookup, Docker runtime preparation, Remote API transport, native integration
+setup, backup/restore, live connectivity and journaled deployment are separated
+from API routing and worker orchestration.
+
+Run the regression suite without startup workers, Docker or a physical Remote:
+
+```bash
+python -m pip install -r requirements.txt ruff
+UC_INSTALLER_DISABLE_BACKGROUND=1 python -m unittest discover -s tests -v
+ruff check --select F821 uc_installer.py dashboard_cache.py installer_services tests
+for file in static/*.js; do node --check "$file"; done
+```
+
+GitHub Actions runs Python 3.11 and 3.13 tests, undefined-name checks, OpenAPI
+generation, frontend syntax checks, and an isolated Docker-backed replacement
+and rollback smoke test. The loopback WebSocket tests exchange real UC protocol
+messages; Remote API behavior is tested with mocks.
+
 ## Project structure
 
 ```text
@@ -329,8 +398,17 @@ uc-external-integration-installer/
 ├── install.sh
 ├── uninstall.sh
 ├── requirements.txt
-├── tests/
-│   └── test_official_integrations.py
+├── dashboard_cache.py
+├── installer_services/
+│   ├── registry.py
+│   ├── updates.py
+│   ├── docker_runtime.py
+│   ├── remote.py
+│   ├── setup.py
+│   ├── backup.py
+│   ├── connectivity.py
+│   └── deployment.py
+├── tests/                    # service, API, protocol and Docker regression tests
 ├── static/
 │   ├── index.html
 │   ├── styles.css
@@ -374,6 +452,9 @@ http://<host-ip>:8900/docs
 | `GET` | `/api/health/overview` | Host, Docker, remote, and installer health |
 | `GET` | `/api/diagnostics` | Support diagnostics |
 | `GET` | `/api/stats` | Managed-container runtime statistics |
+| `GET` | `/api/instances/{id}/connectivity` | Live Docker, TCP, Integration API and Remote checks |
+| `GET` | `/api/deployments/recovery` | List interrupted deployments requiring recovery |
+| `POST` | `/api/instances/{id}/deployment-recovery` | Queue recovery of an interrupted deployment |
 
 ### Setup and settings
 
