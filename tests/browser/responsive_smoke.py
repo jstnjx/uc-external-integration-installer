@@ -28,7 +28,9 @@ class ResponsiveFixture(P2Fixture, RoadmapFixture):
 def check_page(page, label):
     width=page.evaluate("document.documentElement.clientWidth")
     actual=page.evaluate("document.documentElement.scrollWidth")
-    assert actual <= width + 2, f"{label}: page overflow {actual}px at {width}px"
+    if actual > width + 2:
+        offenders=page.evaluate("""() => [...document.querySelectorAll('body *')].filter(e => e.getBoundingClientRect().right > document.documentElement.clientWidth+2 && getComputedStyle(e).position!=='fixed').slice(0,12).map(e=>[e.tagName,e.id,e.className?.baseVal||e.className,Math.round(e.getBoundingClientRect().right)])""")
+        raise AssertionError(f"{label}: page overflow {actual}px at {width}px; {offenders}")
     for dialog in page.locator("dialog[open]").all():
         bounds=dialog.bounding_box()
         assert bounds and bounds["x"]>=-1 and bounds["x"]+bounds["width"]<=width+2, (label,bounds,width)

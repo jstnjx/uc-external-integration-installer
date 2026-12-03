@@ -37,6 +37,7 @@
     const button=btn(title,()=>busy(m,button,fn),kind);m.foot.append(button);return button;
   }
   const pretty=data=>el('pre',JSON.stringify(data,null,2),'p1-log');
+  function appendValues(root,rows){const grid=el('div',null,'ui-key-values');for(const [key,value] of rows){const line=el('div',null,'ui-key-value');line.append(el('span',key,'hint'),el('span',value??'—'));grid.append(line);}root.append(grid);}
   const section=(body,title,description='')=>{const box=el('section',null,'p2-section');box.append(el('h3',title));if(description)box.append(p(description));body.append(box);return box;};
   function showJob(m,result,title){m.d.close();followJob(result.job_id,title);}
   // Historical resource monitoring. Null values remain gaps, not zeros.
@@ -228,19 +229,34 @@
       body.replaceChildren(p('Inspecting Docker metadata…'));
       try{
         const data=await api(path(id,'container-inspection')+(reveal?'?reveal_environment=true':''));
-        if(!m.d.open)return;body.replaceChildren(pretty(data));
+        if(!m.d.open)return;body.replaceChildren();
+        const overview=section(body,'Container');
+        appendValues(overview,[['Status',data.status],['Container ID',data.id],['Image ID',data.image_id],['Image size',bytes(data.image_size)],['Network',data.network_mode],['Restarts',data.restart_count]]);
+        const resources=InstallerUI.disclose('Resources and restart policy',body,false);
+        appendValues(resources,[['CPU limit',data.nano_cpus?String(data.nano_cpus/1e9)+' cores':'Unlimited'],['Memory limit',data.memory?bytes(data.memory):'Unlimited'],['Restart policy',data.restart_policy?.Name],['Retry limit',data.restart_policy?.MaximumRetryCount]]);
+        for(const [title,values] of [['Image tags',data.image_tags],['Image layers',data.layers],['Mounts',data.mounts],['Port bindings',data.port_bindings],['Devices',data.devices]]){
+          const box=InstallerUI.disclose(title,body,false);if(values&&Object.keys(values).length)box.append(pretty(values));else box.append(p('None reported.'));
+        }
+        const environment=InstallerUI.disclose('Environment variables and runtime command',body,reveal);
+        appendValues(environment,(data.environment||[]).map(row=>[row.name,row.value??'Hidden']));
+        if(reveal){environment.append(el('h4','Entrypoint'),pretty(data.entrypoint),el('h4','Command'),pretty(data.command));}
+        else environment.append(p('Values and runtime arguments are hidden until explicitly revealed.'));
+        InstallerUI.disclose('Raw Docker metadata',body,false).append(pretty(data));
       }catch(error){body.replaceChildren(p(error.message,'p1-warning'));}
     }
-    m.foot.prepend(btn('Reveal environment and command',()=>{if(confirm('Environment variables and runtime arguments may contain secrets. Reveal them?'))load(true);}));
+    m.foot.prepend(btn('Reveal environment and command',async()=>{const result=await uiConfirm({title:'Reveal sensitive values?',message:'Environment variables and runtime arguments may contain credentials.',confirmText:'Reveal'});if(result.confirmed)load(true);}));
     await load();
   };
   window.openStorageUsage=async id=>{
     const m=modal('Storage usage',id?name(id):'Installer host'),status=p('Measuring storage…');m.body.append(status);
     try{
       const data=await api('/api/storage',{timeout:120000});if(!m.d.open)return;status.remove();
-      m.body.append(p('Disk free: '+bytes(data.disk.free)+' of '+bytes(data.disk.total)),p('Portable encrypted backups: '+bytes(data.backup_bytes)),p('Monitoring database: '+bytes(data.monitoring_bytes)),p('Image and source sizes may be shared by multiple instances; do not sum them as physical disk consumption.'));
+      const disk=section(m.body,'Host storage');
+      appendValues(disk,[['Available space',bytes(data.disk.free)+' / '+bytes(data.disk.total)],['Encrypted backups',bytes(data.backup_bytes)],['Monitoring database',bytes(data.monitoring_bytes)]]);
+      if(data.disk.total){const bar=el('progress');bar.max=data.disk.total;bar.value=Math.max(0,data.disk.total-data.disk.free);bar.setAttribute('aria-label','Disk space used');disk.append(bar);}
+      m.body.append(p('Image and source sizes may be shared by multiple instances; do not sum them as physical disk consumption.'));
       for(const row of data.instances.filter(x=>!id||x.id===id)){
-        const box=section(m.body,row.name);box.append(p('Image: '+bytes(row.image_bytes)),p('Source: '+bytes(row.source_bytes)),p('Configuration: '+bytes(row.config_bytes)),p('Runtime data: '+bytes(row.runtime_bytes)),p('File history: '+bytes(row.file_history_bytes)),p('Retained deployment snapshots: '+bytes(row.snapshot_bytes)));
+        const box=section(m.body,row.name);appendValues(box,[['Image',bytes(row.image_bytes)],['Source',bytes(row.source_bytes)],['Configuration',bytes(row.config_bytes)],['Runtime data',bytes(row.runtime_bytes)],['File history',bytes(row.file_history_bytes)],['Deployment snapshots',bytes(row.snapshot_bytes)]]);
       }
     }catch(error){status.textContent=error.message;}
   };
@@ -374,7 +390,7 @@
           const result=await api(path(id,'snapshots/'+enc(row.name)+'/restore'),json('POST',{config:config.checked,runtime:runtime.checked}));showJob(m,result,'Restoring configuration snapshot for '+name(id));
         }),'primary');box.append(button);
         box.append(btn('Download unencrypted snapshot',async()=>{
-          if(!confirm('This snapshot may contain credentials. Download the unencrypted archive?'))return;
+          const confirm=await uiConfirm({title:'Download unencrypted snapshot?',message:'The snapshot may contain credentials. Store it securely.',confirmText:'Download'});if(!confirm.confirmed)return;
           try{
             const response=await fetch(path(id,'snapshots/'+enc(row.name)),{headers:headers()});
             if(!response.ok)throw Error('Snapshot download failed (HTTP '+response.status+')');

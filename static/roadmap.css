@@ -183,3 +183,11 @@ dialog#dialogBack>.dialog{width:100%;margin:0;max-height:calc(100dvh - 24px)}
 #healthContent .health-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 #metrics .p2-chart svg{height:auto;min-width:0}
 @media(max-width:760px){.overview{width:100%;grid-template-columns:repeat(2,minmax(0,1fr))}.overview-item{min-width:0}.header-more .nav-action{display:grid;place-items:center}.header-more-menu{right:auto;left:0;position:fixed;top:auto;margin-top:8px;left:auto;right:12px}.page-head>div:first-child{flex-basis:100%}#healthContent .health-grid{grid-template-columns:minmax(0,1fr)}.workspace-view>header h2{font-size:20px}.integration-row .details{padding:10px}.p2-editor-row{gap:6px}.dialog-foot{justify-content:flex-end}}
+
+.ui-key-values{display:grid;gap:0;min-width:0}
+.ui-key-value{display:grid;grid-template-columns:minmax(90px,1fr) minmax(0,2fr);gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px;overflow-wrap:anywhere;align-items:start}
+.ui-key-value:last-child{border-bottom:0}
+.ui-key-value>span{min-width:0}
+.ui-key-value .hint{margin:0;color:var(--muted)}
+.p2-section progress{width:100%;margin-top:12px;accent-color:var(--yellow)}
+@media(max-width:420px){.ui-key-value{grid-template-columns:minmax(0,1fr);gap:2px}.ui-key-value>span:last-child{font-size:12px}.header-actions .nav-action{width:34px}}

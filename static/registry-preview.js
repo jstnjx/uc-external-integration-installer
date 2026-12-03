@@ -17,9 +17,11 @@
     $('instanceDetailsTitle').textContent = it.label || it.name || id;
     $('instanceDetailsSubtitle').textContent = id + ' · ' + (it.status || 'unknown');
     $('instanceDetailsBody').innerHTML = detailsHtml(it);
+    const details=$('instanceDetailsBody').querySelector('.details-sections');
+    if(details)details.id='grid-details-'+id;
     if (!dialog.open) dialog.showModal();
   };
-  dialog.addEventListener('close', () => { detailId = null; });
+  dialog.addEventListener('close', () => { if(!dialog.open){detailId=null;$('instanceDetailsBody').replaceChildren();} });
   dialog.addEventListener('click', e => {
     if (e.target === dialog) { dialog.close(); return; }
     const b = e.target.closest('button');
