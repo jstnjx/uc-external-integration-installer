@@ -84,10 +84,9 @@
       const busy=isBusy(it.id);
       const select=document.createElement('label');select.className='p1-batch-select';const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.checked=!excluded.has(it.id);checkbox.disabled=busy||!!update.blocked;checkbox.setAttribute('aria-label','Select '+(it.label||it.id)+' for batch update');checkbox.onchange=()=>{checkbox.checked?excluded.delete(it.id):excluded.add(it.id);renderUpdates();};select.append(checkbox,document.createTextNode(' Select'));actions.prepend(select);
       if(!update.channel||update.channel==='release')button('Release notes',()=>openReleaseNotes(it.id,update.latest_version),false,false);
-      button('Update controls',()=>openUpdateControls(it.id),false,busy);
+      button('Update settings',()=>openUpdateControls(it.id),false,busy);
       if(update.blocked){const note=document.createElement('span');note.className='hint';note.textContent=update.blocked_reason;actions.append(note);}
-      button('Update settings',()=>openUpdatePolicy(it.id),false,busy);
-      button('Change version',()=>openVersion(it.id),false,busy);
+
       button(busy?'Updating…':'Update',()=>installUpdate(it.id,update.latest_version),true,busy||checking||!!warning||!!update.blocked);
       box.appendChild(row);
     }

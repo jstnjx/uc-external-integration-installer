@@ -11,16 +11,7 @@
   const pill=(text,status)=>el('span',text,'state-pill '+(['connected','success','configured','ok'].includes(status)?'good':['error','conflict','failed'].includes(status)?'bad':'warn'));
   const nameOf=id=>INSTALLED.find(i=>i.id===id)?.label||INSTALLED.find(i=>i.id===id)?.name||id;
   const remoteName=id=>(REMOTES.remotes||[]).find(r=>r.id===id)?.name||id;
-  function modal(title,subtitle=''){
-    const d=el('dialog',null,'dialog integration-setup-dialog p1-dialog');
-    d.setAttribute('aria-label',title);
-    const head=el('div',null,'dialog-head'), text=el('div');
-    text.append(el('h2',title,'dialog-title'),paragraph(subtitle,'dialog-detail'));head.append(text);
-    const body=el('div',null,'dialog-body'), foot=el('div',null,'dialog-foot');
-    const close=btn('Close',()=>d.close());foot.append(close);d.append(head,body,foot);
-    document.body.append(d);d.addEventListener('close',()=>d.remove(),{once:true});d.showModal();
-    return {d,body,foot,close};
-  }
+  const modal=(title,subtitle='')=>InstallerUI.modal(title,subtitle);
   function field(body,title,control,hint){
     const wrapper=el('label',null,'field p1-field');wrapper.append(el('span',title),control);
     if(hint)wrapper.append(paragraph(hint));body.append(wrapper);return control;

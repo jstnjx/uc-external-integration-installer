@@ -1,24 +1,143 @@
-/* Grouped navigation and dense list presentation use the installer palette. */
-.roadmap-nav-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
-.roadmap-nav-tools kbd{font:11px var(--mono);color:var(--muted);margin-left:8px}
-.roadmap-nav-groups{display:flex!important;flex-wrap:wrap;gap:12px!important;align-items:stretch}
-.roadmap-nav-group{min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:var(--r-md);flex:1}
-.roadmap-nav-label{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);display:block;margin-bottom:6px}
-.roadmap-nav-buttons{display:flex;flex-wrap:wrap;gap:5px}
-.roadmap-nav-buttons .tab{font-size:12px;min-height:32px;padding:5px 8px;white-space:nowrap}
-.roadmap-installed-tools{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+/* Shared layout rules for the original black/grey/yellow interface. */
+[hidden]{display:none!important}
+:root{color-scheme:dark}
+main,#dashboardShell,.workspace-panel,.workspace-view,.workspace-view>.body,main section,.row,.card,.details,.control-bar,.section-head,.section-actions,.p1-entity-detail,.p2-section{min-width:0;max-width:100%}
+main section,.dialog-body,.workspace-view>.body{overflow-wrap:anywhere}
+button,input,select,textarea{font-family:var(--sans)}
+.btn,.tab,.nav-action{max-width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
+.btn{justify-content:center;text-align:center}
+.header-actions{flex-wrap:wrap;justify-content:flex-end;min-width:0;overflow:visible}
+.bar-inner .brand{min-width:0}
+.brand h1{overflow-wrap:anywhere}
+.workspace-nav{align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px}
+.workspace-nav .tabs.roadmap-nav-groups{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:4px;max-width:100%}
+.roadmap-nav-group{display:flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0;padding:0 6px 0 0;margin:0 2px 0 0;border-right:1px solid var(--line)}
+.roadmap-nav-group:last-child{border:0;padding-right:0;margin-right:0}
+.roadmap-nav-group .tab{font-size:13px;padding:8px 12px}
+.workspace-meta{margin-left:auto;display:flex;align-items:center}
+.live-status{font-size:11px;color:var(--muted);white-space:nowrap}
+.section-head{align-items:center;flex-wrap:wrap;gap:12px}
+.section-head>div:first-child{min-width:0;flex:1}
+.section-actions,.health-head-actions,.row-actions,.p1-actions,.p1-batch-toolbar,.p1-batch-header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}
+.section-actions .btn{flex:0 1 auto}
+.control-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.control-bar>.search{flex:1 1 220px;min-width:0}
+.control-bar select.filter{flex:0 1 auto;width:auto;min-width:0;max-width:100%}
+.installed-controls .view-switch{flex:none}
+.installed-controls .filter{flex:0 1 auto}
+.installed-filter-panel{margin:-8px 0 16px;padding:12px;background:var(--soft);border:1px solid var(--line);border-radius:var(--r-md)}
+.filter-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr));gap:8px;align-items:center}
+.filter-fields select.filter{width:100%;min-width:0}
+.filter-footer,.backup-tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+.backup-tools{margin:0 0 16px}
+#activeFilterCount:not(:empty){color:var(--yellow);font-weight:600}
+.bulk-bar.show{flex-wrap:wrap;overflow:visible;gap:7px}
+.feature-disclosure{min-width:0;margin:0;border:1px solid var(--line);background:var(--soft);border-radius:var(--r-md)}
+.feature-disclosure+ .feature-disclosure{margin-top:7px}
+.feature-disclosure>summary{display:flex;align-items:center;justify-content:space-between;gap:12px;color:var(--body-strong);font-size:13px;font-weight:600;padding:11px 13px;cursor:pointer;list-style:none}
+.feature-disclosure>summary::-webkit-details-marker{display:none}
+.feature-disclosure>summary:after{content:"";width:7px;height:7px;flex:none;border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);transform:rotate(45deg);margin-right:3px}
+.feature-disclosure[open]>summary:after{transform:rotate(225deg)}
+.feature-disclosure[open]>summary{border-bottom:1px solid var(--line)}
+.feature-disclosure-body{padding:12px;min-width:0}
+.feature-disclosure-body>:first-child{margin-top:0}
+.feature-disclosure-body>:last-child{margin-bottom:0}
+.instance-quick-actions{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.instance-action-groups{display:grid;gap:7px}
+.instance-action-groups .feature-disclosure{margin:0;background:var(--card)}
+.action-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:8px}
+.action-list .btn{justify-content:flex-start;text-align:left;min-height:36px}
+.details-sections{gap:12px}
+.details-sections>section{min-width:0;padding:14px}
+.details-sections .tiles{grid-template-columns:repeat(auto-fit,minmax(min(100%,100px),1fr));margin-bottom:0}
+.det-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr))}
+.kv,.kv>*{min-width:0;overflow-wrap:anywhere}
+.kv{flex-wrap:wrap}
+.integration-row-main{min-width:0;flex-wrap:nowrap}
+.integration-row-state{min-height:0}
+.integration-row-title{min-width:0;overflow-wrap:anywhere}
+.integration-row-content{min-width:0}
+.integration-row-sub{white-space:normal;overflow-wrap:anywhere}
+.integration-row-head{padding-right:26px}
+.integration-title-actions{flex-wrap:wrap}
+.integration-row-meta{gap:6px 12px}
+.integration-row-meta>*{min-width:0;overflow-wrap:anywhere}
+.installed-card-grid .integration-row-main{flex-wrap:nowrap}
+.installed-card-grid .integration-title-actions{flex-wrap:wrap}
+#updatesRows .integration-row-main{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(0,auto);align-items:stretch}
+#updatesRows .integration-row-content{overflow:visible}
+#updatesRows .integration-row-actions{max-width:330px;min-width:0;width:auto;align-self:center;justify-content:flex-end}
+#updatesRows .integration-row-actions .hint{flex-basis:100%;text-align:right}
+#updatesRows .integration-row-actions .btn{white-space:normal}
+#unmatchedRegistrationPanel{margin-top:16px}
+.p1-matrix{max-width:100%;overflow-x:auto;overscroll-behavior-x:contain}
+.p1-matrix-table{min-width:0}
+.p1-matrix-table td,.p1-matrix-table th{min-width:160px;max-width:250px;overflow-wrap:anywhere}
+.p1-matrix-table th:first-child{min-width:145px;max-width:190px}
+.p1-matrix-table .p1-actions .btn{flex:1 1 100%;justify-content:flex-start}
+.p1-entity-layout{grid-template-columns:minmax(0,1fr) minmax(0,1.3fr)}
+.p1-entity-layout>*{min-width:0;max-width:100%}
+.p1-entity-row{flex-wrap:wrap}
+.p2-summary{grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr))}
+.p2-backup-row>div,.p2-backup-row>strong{min-width:0;flex:1 1 180px}
+.p2-chart{min-width:0;max-width:100%;overflow:auto}
+.p2-chart svg{max-width:100%;min-width:0;height:auto}
+.p2-metric-selection{max-height:160px;overflow:auto}
+.p2-metrics-controls label{flex-wrap:wrap;min-width:0}
+.p2-metrics-controls select{max-width:100%}
+.p2-editor-row{min-width:0}
+.p2-editor-row>.p1-field{min-width:0}
+.dialog-back{padding:12px;overflow:auto}
+.dialog-back>.dialog{max-height:calc(100dvh - 24px);display:flex;flex-direction:column;max-width:100%}
+.dialog-back .dialog-body{overflow:auto;min-height:0}
+dialog.integration-setup-dialog,dialog.integration-setup-dialog.p1-dialog,dialog.instance-details-dialog{width:min(640px,calc(100vw - 24px));max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);margin:auto;padding:0;border:1px solid var(--line);background:var(--soft);border-radius:var(--r-lg)}
+dialog.ui-dialog-wide,dialog.instance-details-dialog{width:min(780px,calc(100vw - 24px))!important}
+dialog.integration-setup-dialog[open],dialog.instance-details-dialog[open]{display:flex;flex-direction:column;overflow:hidden}
+dialog::backdrop{background:rgba(0,0,0,.7);backdrop-filter:blur(3px)}
+.dialog-head,.instance-details-head{padding:16px 18px;flex:none;min-width:0;align-items:center}
+.dialog-head>div,.instance-details-head>div{min-width:0}
+.dialog-detail{margin:4px 0 0;font:12px/1.5 var(--sans);color:var(--muted)}
+.dialog-title{overflow-wrap:anywhere}
+.dialog-body,.instance-details-dialog .details{padding:16px 18px;min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain}
+.dialog-body>*,.dialog-body section{max-width:100%;min-width:0}
+.dialog-foot,.workspace-view>.foot{flex:none;display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:12px 18px;justify-content:flex-end}
+.dialog-foot .btn{min-height:36px;flex:0 1 auto}
+.dialog-foot .btn-primary{order:10}
+.dialog-body h3,.dialog-body h4{font-size:14px;font-weight:600;color:var(--ink);margin:14px 0 8px}
+.dialog-body .hint{font-size:12px;line-height:1.5}
+.p1-field{gap:6px;margin:12px 0}
+.p1-field>span:first-child{color:var(--body-strong);font-size:12px;font-weight:600}
+.p1-field input:not([type=checkbox]):not([type=radio]),.p1-field select,.p1-field textarea,.dialog-body textarea,.dialog-body input:not([type=checkbox]):not([type=radio]):not([type=range]),.dialog-body select{box-sizing:border-box;width:100%;min-width:0;max-width:100%;padding:10px 12px;background:var(--card);border:1px solid var(--line);border-radius:var(--r-md);color:var(--ink);font:13px/1.5 var(--sans)}
+.p1-field input:focus,.p1-field select:focus,.p1-field textarea:focus{border-color:var(--yellow);outline:none}
+.p1-field textarea,.dialog-body textarea{resize:vertical;min-height:80px}
+.p1-field input[type=file]{padding:8px}
+.p1-choice{align-items:flex-start;font-size:13px;gap:8px}
+.p1-choice input[type=checkbox]{flex:none;width:auto;margin-top:4px;accent-color:var(--yellow)}
+.p1-warning,.roadmap-error,.p2-error{color:var(--amber);overflow-wrap:anywhere}
+.p1-log,.p1-release-text,.operation-output,pre{max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal}
+.p1-web-frame{max-width:100%;min-height:180px}
+.workspace-view>header{flex-wrap:wrap;gap:8px}
+.workspace-view>header h2,.workspace-view>header .sub{min-width:0;overflow-wrap:anywhere}
+.workspace-view>.foot{padding:12px 0}
+.workspace-view .env-row{flex-wrap:wrap}
+.env-row input{min-width:0;max-width:100%}
 .roadmap-tags{display:flex;gap:5px;flex-wrap:wrap;margin:5px 0}
 .roadmap-icon{font-size:1.05em}
 .roadmap-column-hidden{display:none!important}
-.roadmap-compact.installed-list .integration-row-main{padding:8px 12px!important;min-height:0!important}
-.roadmap-compact.installed-list .integration-row-content{gap:4px!important}
+.roadmap-compact.installed-list .integration-row-main{min-height:0!important}
+.roadmap-compact.installed-list .integration-row-content{padding:8px 12px!important;gap:4px!important}
 .roadmap-compact.installed-list .integration-row-meta{font-size:11px;margin:3px 0!important}
 .roadmap-search-list{max-height:55vh;overflow:auto;display:flex;flex-direction:column;gap:5px}
 .roadmap-search-result{display:block;text-align:left;width:100%;padding:10px;background:var(--card);border:1px solid var(--line);color:var(--ink);border-radius:var(--r-md);cursor:pointer}
 .roadmap-search-result[aria-selected=true],.roadmap-search-result:hover{border-color:var(--yellow);background:var(--soft)}
 .roadmap-preflight{padding:10px;border:1px solid var(--line);border-radius:var(--r-md)}
 .roadmap-preflight p{margin:5px 0}
-.roadmap-dialog textarea{font-family:var(--mono)}
-@media(max-width:720px){.roadmap-nav-group{flex:1 1 43%}.roadmap-nav-tools kbd{display:none}}
-
-.roadmap-header-redundant {display:none!important}
+.operation-drawer{max-height:calc(100dvh - 30px)}
+.operation-list{max-height:min(45vh,450px)}
+.operation-progress-line progress{accent-color:var(--yellow)}
+.operation-meta,.operation-row{overflow-wrap:anywhere;min-width:0}
+.operations-toolbar>div{flex-wrap:wrap;min-width:0}
+.health-card-head,.health-head-actions,.workspace-panel-head{flex-wrap:wrap;min-width:0}
+@media(max-width:900px){#updatesRows .integration-row-main{grid-template-columns:auto minmax(0,1fr)}#updatesRows .integration-row-actions{grid-column:2;max-width:none;padding:0 12px 12px 18px;justify-content:flex-start}#updatesRows .integration-row-actions .hint{text-align:left}}
+@media(max-width:760px){main{padding:16px 12px 90px}.bar-inner{gap:8px;padding:10px 12px}.header-actions{width:100%;justify-content:flex-start;gap:5px;padding:0}.header-actions .nav-action{width:36px;min-height:36px;flex:none}.workspace-nav{gap:6px}.workspace-meta{margin-left:0}.workspace-nav .tabs.roadmap-nav-groups{width:100%;gap:3px}.roadmap-nav-group{border:0;padding:0;margin:0;gap:3px}.roadmap-nav-group .tab{padding:7px 9px;font-size:12px}.control-bar{flex-direction:row;align-items:stretch}.control-bar>.search{flex:1 1 100%}.control-bar select.filter{flex:1 1 140px}.installed-controls .view-switch{flex:1 1 auto}.section-head{flex-direction:row;align-items:flex-start}.section-head>div:first-child{flex-basis:100%}.section-actions{width:auto}.section-actions .btn{flex:0 1 auto}.integration-row-main{flex-wrap:nowrap}.integration-row-content{padding:12px 10px}.integration-row-chevron{width:34px;flex-basis:34px}.integration-row-state{margin:12px 0 12px 9px;width:4px}.integration-row-head{padding-right:25px}.integration-title-actions{flex-wrap:wrap}.p1-entity-layout{grid-template-columns:minmax(0,1fr)}.p1-matrix-table td,.p1-matrix-table th{min-width:145px}.p1-matrix-table th:first-child{min-width:120px}.workspace-view>.foot{position:static}.operation-drawer{max-height:75dvh}.dialog-body,.instance-details-dialog .details{padding:12px}.dialog-head,.dialog-foot{padding:12px}.details-sections>section{padding:10px}.p2-metric-selection{max-height:130px}}
+@media(max-width:380px){.brand h1{font-size:14px}.tab .count{margin-left:3px}.integration-row-head{gap:5px}.instance-quick-actions .btn{flex:1 1 115px}.dialog-foot .btn{flex:1 1 auto}}

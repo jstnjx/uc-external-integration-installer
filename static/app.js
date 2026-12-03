@@ -1496,7 +1496,7 @@ function hideWorkspacePanel(id) {
 function closeModal(id) { hideWorkspacePanel(id); }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
-document.addEventListener('keydown', e => { if (e.key === 'Escape') { const p = document.querySelector('.workspace-panel.show'); if (p && !(p.id === 'setupBack' && $('setupCancel').style.display === 'none')) closeModal(p.id); } });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !document.querySelector('dialog[open], .dialog-back.show')) { const p = document.querySelector('.workspace-panel.show'); if (p && !(p.id === 'setupBack' && $('setupCancel').style.display === 'none')) closeModal(p.id); } });
 
 async function loadSetupBuilds(selected, firstRun = false) {
   const sel = $('setupBranch');
@@ -1749,7 +1749,7 @@ async function init() {
   if(typeof startRoadmapStream==='function')startRoadmapStream();
   if (installedTimer) clearInterval(installedTimer);
   installedTimer = setInterval(() => {
-    if (!window.roadmapStreamConnected && !document.querySelector('.workspace-panel.show') && !document.querySelector('.menu.show')) {
+    if (!window.roadmapStreamConnected && !document.querySelector('.workspace-panel.show, .menu.show, dialog[open]')) {
       refreshInstalledData(false);
       // Every read returns the backend's latest independently refreshed data.
     }

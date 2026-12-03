@@ -27,6 +27,8 @@
 
   let chord=''; let chordTimer;
   document.addEventListener('keydown',e=>{
+    if(document.querySelector('dialog[open], .dialog-back.show'))return;
+    if(e.ctrlKey||e.metaKey||e.altKey)return;
     const tag=e.target.tagName; const typing=/INPUT|TEXTAREA|SELECT/.test(tag)||e.target.isContentEditable;
     if(e.key==='Escape'){ closeMenus(); if(window.SELECTED_INSTALLED?.size){SELECTED_INSTALLED.clear();renderInstalled();} return; }
     if(typing) return;

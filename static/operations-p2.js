@@ -10,17 +10,7 @@
   const json=(method,value)=>({method,body:JSON.stringify(value),timeout:60000});
   const bytes=value=>value==null?'Unavailable':fmtBytes(value);
   const date=value=>value?new Date(value*1000).toLocaleString():'Never';
-  function modal(title,subtitle=''){
-    const d=el('dialog',null,'dialog integration-setup-dialog p1-dialog p2-dialog');
-    d.setAttribute('aria-label',title);
-    const head=el('div',null,'dialog-head'), text=el('div');
-    text.append(el('h2',title,'dialog-title'),p(subtitle,'dialog-detail'));head.append(text);
-    const body=el('div',null,'dialog-body'), foot=el('div',null,'dialog-foot');
-    const close=btn('Close',()=>d.close());foot.append(close);d.append(head,body,foot);document.body.append(d);
-    d.addEventListener('close',()=>d.remove(),{once:true});
-    d.addEventListener('cancel',e=>{if(close.disabled)e.preventDefault();});
-    d.showModal();return {d,body,foot,close};
-  }
+  const modal=(title,subtitle='')=>InstallerUI.modal(title,subtitle,'wide');
   function field(body,title,input,hint=''){
     input.setAttribute('aria-label',title);
     const row=el('label',null,'p1-field');row.append(el('span',title),input);

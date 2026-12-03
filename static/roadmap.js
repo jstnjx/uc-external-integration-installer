@@ -11,13 +11,7 @@
   const json=(method,data)=>({method,body:JSON.stringify(data),timeout:90000});
   const read=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))??fallback;}catch{return fallback;}};
   const write=(key,value)=>{try{localStorage.setItem(key,JSON.stringify(value));}catch{}};
-  function modal(title,subtitle=''){
-    const d=el('dialog',null,'dialog integration-setup-dialog p1-dialog roadmap-dialog');d.setAttribute('aria-label',title);
-    const head=el('div',null,'dialog-head'),heading=el('div');heading.append(el('h2',title,'dialog-title'),p(subtitle,'dialog-detail'));head.append(heading);
-    const body=el('div',null,'dialog-body'),foot=el('div',null,'dialog-foot'),close=btn('Close',()=>d.close());foot.append(close);
-    d.append(head,body,foot);document.body.append(d);d.addEventListener('close',()=>d.remove(),{once:true});
-    d.addEventListener('cancel',e=>{if(close.disabled)e.preventDefault();});d.showModal();return {d,body,foot,close};
-  }
+  const modal=(title,subtitle='')=>InstallerUI.modal(title,subtitle);
   function field(root,title,node,hint=''){
     node.setAttribute('aria-label',title);const label=el('label',null,'p1-field');label.append(el('span',title),node);if(hint)label.append(p(hint));root.append(label);return node;
   }
@@ -103,7 +97,7 @@
   window.loadUnmatchedRegistrations=async()=>{
     const root=E('unmatchedRegistrations');if(!root||unmatchedBusy)return;unmatchedBusy=true;
     try{
-      const data=await api('/api/registration-repair');root.replaceChildren();
+      const data=await api('/api/registration-repair');root.replaceChildren();if(E('unmatchedCount'))E('unmatchedCount').textContent=(data.unmatched||[]).length?String(data.unmatched.length):'';
       for(const row of data.unmatched||[]){
         const card=el('article',null,'p2-backup-row'),info=el('div');
         info.append(el('strong',row.driver_id),p(row.remote_name+' · '+(row.driver_state||'unknown')+(row.stale?' · Cached':'')),p(row.driver_url||'Unknown endpoint','mono'));card.append(info);
@@ -165,7 +159,7 @@
     }
   }
   const baseRender=window.renderInstalled;
-  window.renderInstalled=function(...args){syncOrganization();const value=baseRender.apply(this,args);decorateRows();return value;};
+  window.renderInstalled=function(...args){syncOrganization();const value=baseRender.apply(this,args);decorateRows();filterCount();return value;};
   window.openListPreferences=()=>{
     const m=modal('Installed display options','Saved in this browser');
     const density=select(m.body,'Display density',[['comfortable','Comfortable'],['compact','Compact']],prefs.density);
@@ -183,9 +177,24 @@
   // Keep the existing route buttons/IDs, but group them by task.
   function groupNavigation(){
     const tabs=document.querySelector('.workspace-nav .tabs');if(!tabs||tabs.dataset.grouped)return;tabs.dataset.grouped='1';tabs.classList.add('roadmap-nav-groups');
-    const groups=[['Integrations',['tabInstalledBtn','tabBrowseBtn','tabUpdatesBtn','tabEntitiesBtn'],[]],['Remotes',['tabMatrixBtn'],[['Remotes',()=>openRemotes()]]],['Monitoring',['tabMetricsBtn'],[['Health',()=>openHealth()],['Logs',()=>openInstallerLogs()],['Activity',()=>openActivity()],['Operations',()=>openOperationHistory()]]],['System',['tabBackupsBtn'],[['Settings',()=>openMaint()]]]];
-    for(const [title,ids,actions] of groups){const group=el('div',null,'roadmap-nav-group'),row=el('div',null,'roadmap-nav-buttons');group.append(el('span',title,'roadmap-nav-label'),row);for(const id of ids){const node=E(id);if(node)row.append(node);}for(const [label,action] of actions){const b=btn(label,action);b.className='tab';row.append(b);}tabs.append(group);}
-    for(const button of document.querySelectorAll('header .nav-action'))button.classList.add('roadmap-header-redundant');
+    const groups=[['Integrations',['tabInstalledBtn','tabBrowseBtn','tabUpdatesBtn']],['Remotes',['tabMatrixBtn','tabEntitiesBtn']],['Monitoring',['tabMetricsBtn']],['System',['tabBackupsBtn']]];
+    for(const [title,ids] of groups){const group=el('div',null,'roadmap-nav-group');group.setAttribute('role','group');group.setAttribute('aria-label',title);for(const id of ids){const node=E(id);if(node)group.append(node);}tabs.append(group);}
+    const header=document.querySelector('.header-actions');
+    const action=(label,icon,fn)=>{const b=btn('',fn);b.className='nav-action';b.title=label;b.setAttribute('aria-label',label);const glyph=el('span',icon,'material-symbols-outlined');glyph.setAttribute('aria-hidden','true');b.append(glyph,el('b',label));header?.append(b);return b;};
+    action('Operations','list_alt',()=>openOperationHistory());
+    action('Support bundle','download',()=>openSupportBundle());
+  }
+  window.toggleInstalledFilters=()=>{
+    const panel=E('installedFilterPanel'),button=E('installedFilterToggle');
+    panel.hidden=!panel.hidden;button.setAttribute('aria-expanded',String(!panel.hidden));
+  };
+  window.clearInstalledFilters=()=>{
+    for(const id of filterIds){const node=E(id);if(node)node.value=id==='installedSort'?'name':'';}
+    E('filterPresets').value='';saveInstalledView();renderInstalled();
+  };
+  function filterCount(){
+    const count=filterIds.filter(id=>!['installedSort','installedSearch'].includes(id)&&E(id)?.value).length;
+    E('activeFilterCount').textContent=count?String(count):'';
   }
   // Common search + keyboard navigation, including actual integration actions.
   let palette=null;
@@ -250,7 +259,7 @@
     if(type==='unavailable'){window.roadmapStreamConnected=false;showConnection('Polling fallback');return;}
     const data=JSON.parse(payload);
     lastEvent=Date.now();window.roadmapStreamConnected=true;showConnection('Live updates');
-    if(type==='dashboard'){pendingDashboard=data;if(!document.querySelector('.workspace-panel.show')&&!document.querySelector('.menu.show')){applyDashboard(data);pendingDashboard=null;}}
+    if(type==='dashboard'){pendingDashboard=data;if(!document.querySelector('.workspace-panel.show, .menu.show, dialog[open]')){applyDashboard(data);pendingDashboard=null;}}
     if(type==='jobs')acceptJobs(data);
   }
   async function connectStream(generation){
@@ -271,11 +280,11 @@
   window.startRoadmapStream=()=>{streamGeneration++;controller?.abort();lastEvent=Date.now();connectStream(streamGeneration);};
   setInterval(()=>{
     if(controller&&Date.now()-lastEvent>18000){controller.abort();lastEvent=Date.now();}
-    if(pendingDashboard&&!document.querySelector('.workspace-panel.show')&&!document.querySelector('.menu.show')){applyDashboard(pendingDashboard);pendingDashboard=null;}
+    if(pendingDashboard&&!document.querySelector('.workspace-panel.show, .menu.show, dialog[open]')){applyDashboard(pendingDashboard);pendingDashboard=null;}
     if(!window.roadmapStreamConnected&&tracked.size){for(const id of [...tracked.keys()])api('/api/jobs/'+enc(id)).then(job=>{latestJobs.set(id,job);acceptJobs([...latestJobs.values()]);}).catch(()=>{});}
   },3000);
   groupNavigation();renderPresets();syncOrganization();decorateRows();
   const logout=document.createElement('button');logout.className='btn secondary';logout.textContent='Sign out';logout.addEventListener('click',async()=>{try{await api('/api/session',{method:'DELETE'});}finally{sessionStorage.removeItem('uc_session');localStorage.removeItem('uc_token');location.reload();}});
-  const header=document.querySelector('.roadmap-nav-tools');if(header&&token())header.append(logout);
+  const header=document.querySelector('.header-actions');logout.className='nav-action';if(header&&token())header.append(logout);
   if(TAB==='matrix')loadUnmatchedRegistrations();
 })();

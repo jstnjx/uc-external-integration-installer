@@ -156,5 +156,5 @@
     pollJobs();
   };
   renderOperations();
-  setInterval(pollJobs,1500);pollJobs();
+  setInterval(()=>{if(!window.roadmapStreamConnected)pollJobs();},1500);pollJobs();
 })();
