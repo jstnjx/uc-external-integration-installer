@@ -21,7 +21,7 @@
       [/network|fetch|timeout|timed out/i, ['Connection failed', 'The installer may be restarting. The request will be retried where safe.']],
     ];
     for (const [rx,[title,suggestion]] of map) if (rx.test(raw)) return {title, detail:raw, suggestion, path};
-    return {title:'Request failed', detail:raw.replace(/^HTTP \d+\s*/i,''), suggestion:'Review the related logs and retry.', path};
+    return {title:'Request failed', detail:raw, suggestion:'Review the related logs and retry.', path};
   }
   window.api = async function(path, opts={}) {
     const method=(opts.method||'GET').toUpperCase();
@@ -31,14 +31,18 @@
       let attempt=0, last;
       const max=method==='GET'?3:1;
       while(attempt<max){
+        const ctrl=new AbortController();
+        const timer=setTimeout(()=>ctrl.abort(), Number(opts.timeout||20000));
         try {
-          const ctrl=new AbortController();
-          const timer=setTimeout(()=>ctrl.abort(), Number(opts.timeout||20000));
-          const result=await rawApi(path,{...opts,signal:opts.signal||ctrl.signal});
-          clearTimeout(timer); return result;
-        } catch(e){ last=e; attempt++; if(attempt<max) await new Promise(r=>setTimeout(r,300*Math.pow(2,attempt-1))); }
+          return await rawApi(path,{...opts,signal:opts.signal||ctrl.signal});
+        } catch(e){
+          last=e; attempt++;
+          const retryable=e.transport===true || (e.name==='AbortError'&&!opts.signal) || [429,502,503,504].includes(e.status);
+          if(!retryable || opts.signal?.aborted || attempt>=max)break;
+        } finally { clearTimeout(timer); }
+        await new Promise(r=>setTimeout(r,300*Math.pow(2,attempt-1)));
       }
-      const n=normalizeError(last,path); const err=new Error(n.detail); err.normalized=n; throw err;
+      const n=normalizeError(last,path); const err=new Error(n.detail); err.normalized=n; err.status=last?.status; err.transport=last?.transport; throw err;
     };
     const promise=run().finally(()=>pending.delete(key)); if(method==='GET')pending.set(key,promise); return promise;
   };
@@ -106,7 +110,7 @@
     const choice=await uiPrompt({title:'Register selected integrations',message:'Enter the remote name or ID.',label:'Remote',value:remotes[0].name||remotes[0].id});if(!choice.confirmed)return;
     const remote=remotes.find(r=>r.id===choice.value||r.name===choice.value);if(!remote){operationNotice('Unknown remote','No configured remote matches that value.','failed');return;}
     const results=await Promise.all(ids.map(async id=>{try{return{id,pre:await preflight(remote.id,id)}}catch(e){return{id,error:e}}}));
-    const lines=results.map(r=>r.error?`${r.id}: preflight failed`:r.pre.issues.length?`${r.id}: ${r.pre.issues.map(i=>i.message).join('; ')}`:`${r.id}: will register`);
+    const lines=results.map(r=>r.error?`${r.id}: preflight failed: ${r.error.message}`:r.pre.issues.length?`${r.id}: ${r.pre.issues.map(i=>i.message).join('; ')}`:`${r.id}: will register`);
     const eligible=results.filter(r=>r.pre?.ok&&!r.pre.issues.some(i=>i.code==='driver_id_exists'));
     const d=await uiConfirm({title:`Register ${ids.length} integrations on ${remote.name}`,message:`${eligible.length} will register. ${ids.length-eligible.length} require attention.`,detail:lines.join('\n'),confirmText:'Register eligible'});if(!d.confirmed)return;
     for(const r of eligible){try{await registerIntegration(r.id,remote.id)}catch{}}
@@ -114,7 +118,10 @@
   const rawRegister=window.registerIntegration;
   window.registerIntegration=async function(id,remoteId){
     remoteId=remoteId||(REMOTES.remotes||[])[0]?.id; if(!remoteId)return rawRegister(id,remoteId);
-    const pf=await preflight(remoteId,id); const blocking=pf.issues.filter(i=>i.severity==='error');
+    let pf;
+    try { pf=await preflight(remoteId,id); }
+    catch(e){operationNotice('Registration preflight failed','', 'failed',{error:e,retry:()=>window.registerIntegration(id,remoteId),logTarget:'installer'});return;}
+    const blocking=pf.issues.filter(i=>i.severity==='error');
     if(blocking.length){operationNotice('Registration blocked',blocking.map(i=>i.message).join('; '),'failed');return;}
     if(pf.issues.length){const d=await uiConfirm({title:'Registration preflight',message:'Potential conflicts were detected.',detail:pf.issues.map(i=>i.message).join('\n'),confirmText:'Continue'});if(!d.confirmed)return;}
     return rawRegister(id,remoteId);
