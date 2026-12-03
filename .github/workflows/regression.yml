@@ -74,3 +74,4 @@ jobs:
       - run: python -m pip install playwright
       - run: python -m playwright install --with-deps chromium
       - run: python tests/browser/p1_smoke.py
+      - run: python tests/browser/p2_smoke.py
