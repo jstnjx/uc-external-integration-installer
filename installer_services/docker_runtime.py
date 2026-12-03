@@ -130,7 +130,8 @@ def _verify_container_started(
         if last_status == "running":
             if stable_since is None:
                 stable_since = now
-            if now - stable_since >= stable_for and _tcp_port_accepting(port):
+            health = (container.attrs.get("State", {}).get("Health") or {}).get("Status")
+            if now - stable_since >= stable_for and _tcp_port_accepting(port) and health in (None, "healthy"):
                 if restart_count:
                     job.log(
                         f"Container startup check passed after {restart_count} transient restart"
@@ -169,6 +170,9 @@ def _verify_container_started(
         details.append(f"exit_code={exit_code}")
     elif last_status == "running" and not _tcp_port_accepting(port):
         details.append(f"port_{port}=not_listening")
+    health = (state.get("Health") or {}).get("Status")
+    if health and health != "healthy":
+        details.append(f"health={health}")
     if oom_killed:
         details.append("oom_killed=true")
     if state_error:

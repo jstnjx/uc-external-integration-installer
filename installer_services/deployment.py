@@ -82,8 +82,9 @@ class DeploymentJournal:
         return self.directory / "journal.json"
 
     def save(self, phase):
-        self.data["phase"] = phase
-        atomic_json(self.path, self.data)
+        updated = {**self.data, "phase": phase}
+        atomic_json(self.path, updated)
+        self.data = updated
 
     @classmethod
     def create(cls, root, job_id, instance_id, previous, old_id, old_state, baseline):
@@ -106,7 +107,7 @@ class DeploymentJournal:
         data = json.loads((directory / "journal.json").read_text())
         if Path(data["instance_id"]).name != data["instance_id"] or data["instance_id"] in ("", ".", ".."):
             raise ValueError("Invalid integration instance ID")
-        if data.get("phase") not in ("created", "snapshot_ready", "committed"):
+        if data.get("phase") not in ("created", "snapshot_ready", "local_restored", "committed"):
             raise ValueError("Invalid deployment phase")
         return cls(directory, data)
 
@@ -165,11 +166,19 @@ def recover(journal, paths, lookup, restore_record, remote_verify, job):
             old.remove()
         journal.cleanup()
         return "committed"
+    if data["phase"] == "local_restored":
+        remote_verify(data.get("baseline", []), job, rollback=True)
+        journal.cleanup()
+        return "rolled_back"
     if old_id and old is None:
         raise RuntimeError("Original container is missing; journal retained for manual recovery")
     if data["phase"] == "snapshot_ready":
         candidate = lookup(iid)
         if candidate is not None and candidate.id != old_id:
+            candidate.reload()
+            labels = candidate.attrs.get("Config", {}).get("Labels") or {}
+            if labels.get("uc.deployment.job") != journal.directory.name:
+                raise RuntimeError("Candidate container ownership changed; refusing to remove it")
             _stop(candidate)
             candidate.remove()
         if old is not None:
@@ -189,6 +198,7 @@ def recover(journal, paths, lookup, restore_record, remote_verify, job):
             if data["old_state"] == "paused":
                 old.pause()
     if data["phase"] == "snapshot_ready":
+        journal.save("local_restored")
         remote_verify(data.get("baseline", []), job, rollback=True)
     journal.cleanup()
     job.log("Previous deployment and persistent configuration restored")

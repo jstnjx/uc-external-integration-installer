@@ -166,6 +166,7 @@ class RemoteConnectivity:
             return {"remote_id": rid, "driver_id": previous["driver_id"],
                     "old_url": url, "new_url": new_url,
                     "state": str(driver.get("driver_state") or "UNKNOWN").upper(),
+                    "version": str(driver.get("version") or ""),
                     "enabled": driver.get("enabled")}
 
         def safe_read(item):
@@ -182,7 +183,7 @@ class RemoteConnectivity:
         with ThreadPoolExecutor(max_workers=min(8, len(remotes))) as pool:
             return [row for row in pool.map(safe_read, remotes) if row is not None]
 
-    def _ensure(self, row, rollback, timeout):
+    def _ensure(self, row, rollback, timeout, expected_version):
         rid = row["remote_id"]
         remote = self.remotes().get(rid)
         if remote is None:
@@ -193,8 +194,15 @@ class RemoteConnectivity:
         path = driver_path(driver_id)
         deadline = time.monotonic() + timeout
         patched = False
+        expected_version = row.get("version") if rollback else expected_version
         while True:
-            driver = self._read(remote, driver_id)
+            try:
+                driver = self._read(remote, driver_id)
+            except Exception:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Remote {rid}: could not read driver status")
+                time.sleep(1)
+                continue
             if driver is None:
                 raise RuntimeError(f"Remote {rid}: registered driver is missing")
             if str(driver.get("driver_type") or "").upper() not in ("", "EXTERNAL"):
@@ -211,19 +219,29 @@ class RemoteConnectivity:
                                             json_body={"driver_url": expected}, timeout=15)
                     response.raise_for_status()
                     patched = True
-            elif (row["state"] != "ACTIVE" or row.get("enabled") is False
-                  or driver.get("driver_state") == "ACTIVE"):
+            elif row["state"] != "ACTIVE" or row.get("enabled") is False:
                 return str(driver.get("driver_state") or "UNKNOWN")
+            elif driver.get("driver_state") == "ACTIVE":
+                actual_version = str(driver.get("version") or "").lstrip("v")
+                if not expected_version or actual_version == str(expected_version).lstrip("v"):
+                    return "ACTIVE"
+                if not patched:
+                    response = self.request(remote, "PATCH", path,
+                                            json_body={"driver_url": expected}, timeout=15)
+                    response.raise_for_status()
+                    patched = True
+                elif time.monotonic() >= deadline:
+                    raise RuntimeError(f"Remote {rid}: active driver reports a different version")
             elif time.monotonic() >= deadline:
                 raise RuntimeError(f"Remote {rid}: previously active driver did not reconnect")
             time.sleep(1)
 
-    def verify(self, baseline, job, rollback=False, timeout=30):
+    def verify(self, baseline, job, rollback=False, timeout=30, expected_version=None):
         if not baseline:
             return 0
         # Run in parallel so sleeping or slow Remotes don't multiply downtime.
         def verify_one(row):
-            state = self._ensure(row, rollback, timeout)
+            state = self._ensure(row, rollback, timeout, expected_version)
             job.log(f"Remote {row['remote_id']}: registration verified; connection {state}")
             return state == "ACTIVE"
 

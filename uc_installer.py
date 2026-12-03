@@ -56,6 +56,8 @@ from installer_services.docker_runtime import (get_docker, docker_available, _co
                                                _tcp_port_accepting, _verify_container_started)
 from installer_services.setup import setup_request, setup_metadata
 from installer_services.backup import backup_archive
+from installer_services.connectivity import RemoteConnectivity, tcp_probe, websocket_probe, result as connectivity_result
+from installer_services.deployment import atomic_json, deploy, journals, recover
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -120,6 +122,7 @@ APPS_DIR = DATA_DIR / "apps"
 CONFIG_DIR = DATA_DIR / "config"
 RUNTIME_DATA_DIR = DATA_DIR / "integration-data"
 STATE_FILE = DATA_DIR / "state.json"
+DEPLOYMENT_DIR = DATA_DIR / "deployment-journal"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
 REGISTRY_CACHE = DATA_DIR / "registry.json"
 for d in (APPS_DIR, CONFIG_DIR, RUNTIME_DATA_DIR):
@@ -465,9 +468,7 @@ def load_state() -> dict[str, Any]:
 
 
 def save_state(state: dict[str, Any]) -> None:
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2))
-    tmp.replace(STATE_FILE)
+    atomic_json(STATE_FILE, state)
     _request_snapshots("runtime", "stats", "versions", "updates")
 
 
@@ -1086,7 +1087,7 @@ def reconcile_state() -> None:
         instance_id = c.name
         if re.search(r"-rollback-[a-f0-9]{12}$", instance_id):
             continue
-        if instance_id in state["integrations"]:
+        if instance_id in state["integrations"] or _deployment_pending(instance_id):
             continue
         labels = c.attrs.get("Config", {}).get("Labels", {}) or {}
         integration_id = labels.get(LABEL_ID, instance_id)
@@ -1488,6 +1489,8 @@ def serialize_allocation(fn):
 
 
 def new_job(kind: str, integration_id: str, port: int | None = None) -> Job:
+    if kind != "update" and _deployment_pending(integration_id):
+        raise HTTPException(409, "Deployment recovery is required; open Connection diagnostics")
     job = Job(kind, integration_id)
     job.port = port
     with _jobs_lock:
@@ -1977,6 +1980,53 @@ def _runtime_volumes(entry: dict[str, Any], instance_id: str, image: str,
     return volumes
 
 
+def _deployment_paths(instance_id):
+    return {"config": CONFIG_DIR / instance_id, "integration-data": RUNTIME_DATA_DIR / instance_id}
+
+
+def _restore_deployment_record(instance_id, previous):
+    if previous:
+        record_integration(previous)
+    else:
+        forget_integration(instance_id)
+
+
+def _connectivity_service():
+    return RemoteConnectivity(remote_request, _expected_driver_url, _driver_is_ours,
+                              lambda: load_remotes().get("remotes", {}))
+
+
+def _deployment_pending(instance_id):
+    return [j for j in journals(DEPLOYMENT_DIR) if j.data["instance_id"] == instance_id]
+
+
+def _ensure_instance_idle(instance_id):
+    with _jobs_lock:
+        if any(j.integration_id == instance_id and j.status == "running" for j in JOBS.values()):
+            raise HTTPException(409, "Instance operation in progress")
+    if _deployment_pending(instance_id):
+        raise HTTPException(409, "Deployment recovery is required; open Connection diagnostics")
+
+
+def _runtime_ws_path(entry):
+    ws_path = str(external_runtime_profile(entry).get("ws_path") or "").strip()
+    if ws_path and not ws_path.startswith("/"):
+        ws_path = "/" + ws_path
+    return ws_path.rstrip("/") or "/"
+
+
+def _verify_application(port, entry, job):
+    deadline = time.monotonic() + 18
+    while True:
+        probe = websocket_probe(port, _runtime_ws_path(entry))
+        if probe["status"] in ("ok", "auth_required"):
+            job.log("Integration API: " + probe["detail"])
+            return probe
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Integration API readiness failed: " + probe["detail"])
+        time.sleep(1)
+
+
 def _run_container(
     entry: dict[str, Any], instance_id: str, ordinal: int, image: str, source: str,
     port: int, extra_env: dict[str, str], entrypoint: str | None, job: Job,
@@ -1985,97 +2035,31 @@ def _run_container(
 ):
     integration_id = entry["id"]
     cfg = CONFIG_DIR / instance_id
-    job.stage(65, "Preparing runtime")
-    _prepare_config_directory(image, cfg, job)
-
+    previous = load_state()["integrations"].get(instance_id)
+    prev = dict(previous or {})
+    existing = _container_for(instance_id)
+    if existing is not None:
+        existing.reload()
+        labels = existing.attrs.get("Config", {}).get("Labels") or {}
+        if labels.get(LABEL_MANAGED) != "managed" or labels.get(LABEL_INSTANCE, instance_id) != instance_id:
+            raise RuntimeError("Container name belongs to an unmanaged container; refusing replacement")
+        if previous and not prev.get("image_id") and existing.image:
+            prev["image_id"] = existing.image.id
+            previous = prev
     env = base_environment(port, entrypoint, entry)
     env.update({str(k): str(v) for k, v in (extra_env or {}).items()})
-
     base_driver = entry_base_driver_id(entry)
     driver_id = instance_driver_id(base_driver, ordinal)
     name = entry.get("name", integration_id)
     label = instance_label(name, ordinal)
-
     volumes = {str(cfg): {"bind": "/config", "mode": "rw"}}
-    volumes.update(_runtime_volumes(entry, instance_id, image, job))
-
     run_kwargs: dict[str, Any] = {}
     if platform:
         run_kwargs["platform"] = platform
     command = external_runtime_profile(entry).get("command")
     if command:
         run_kwargs["command"] = command
-
-    existing = _container_for(instance_id)
-    was_running = False
-    renamed = False
-    container = None
-    try:
-        if existing is not None:
-            existing.reload()
-            was_running = existing.status in ("running", "restarting", "paused")
-            job.log("Stopping previous container before replacement ...")
-            if existing.status == "paused":
-                existing.unpause()
-            if was_running:
-                existing.stop(timeout=15)
-            existing.reload()
-            if existing.status in ("running", "restarting", "paused"):
-                raise RuntimeError("Previous container did not stop; refusing replacement")
-            existing.rename(f"{instance_id}-rollback-{job.id}")
-            renamed = True
-        job.stage(75, "Waiting for port release")
-        _wait_for_port_release(port, job)
-        job.stage(80, "Starting container")
-        job.log(f"Starting container '{instance_id}' on port {port} ...")
-        container = get_docker().containers.run(
-            image,
-            name=instance_id,
-            detach=True,
-            network_mode="host",
-            restart_policy={"Name": "on-failure", "MaximumRetryCount": 5},
-            environment=env,
-            volumes=volumes,
-            labels={
-                LABEL_MANAGED: "managed",
-                LABEL_ID: integration_id,
-                LABEL_INSTANCE: instance_id,
-                LABEL_ORDINAL: str(ordinal),
-                LABEL_NAME: name,
-                LABEL_SOURCE: source,
-                LABEL_PORT: str(port),
-            },
-            **run_kwargs,
-        )
-        job.stage(90, "Verifying startup")
-        _verify_container_started(container, job, port)
-    
-    except Exception:
-        if existing is not None:
-            if renamed:
-                try:
-                    failed = container or _container_for(instance_id)
-                    if failed is not None:
-                        failed.remove(force=True)
-                    existing.rename(instance_id)
-                except Exception as rollback_exc:
-                    job.log(f"ERROR: could not restore previous container name: {rollback_exc}")
-                    raise
-            if was_running:
-                try:
-                    existing.start()
-                    job.log("Previous container restarted after failed replacement")
-                except Exception as rollback_exc:
-                    job.log(f"ERROR: could not restart previous container: {rollback_exc}")
-        raise
-    if existing is not None:
-        try:
-            existing.remove()
-        except Exception as exc:
-            job.log(f"WARNING: failed to remove stopped rollback container: {exc}")
-
-    prev = load_state()["integrations"].get(instance_id, {})
-    record_integration({
+    current = {
         "instance_id": instance_id,
         "id": instance_id,
         "integration_id": integration_id,
@@ -2101,11 +2085,74 @@ def _run_container(
         "update_policy": prev.get("update_policy"),
         "installed_at": prev.get("installed_at") or datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat(),
-    })
+    }
+
+    service = _connectivity_service()
+    job.stage(60, "Capturing Remote registration baseline")
+    baseline = service.capture(previous, current, job)
+    if baseline:
+        job.log(f"Captured {len(baseline)} matching Remote registration(s)")
+    else:
+        job.log("No reachable matching Remote registrations to validate")
+    if image.startswith("sha256:") and prev.get("image"):
+        current["image"] = prev["image"]
+
+    def prepare():
+        job.stage(70, "Preparing runtime")
+        _prepare_config_directory(image, cfg, job)
+        volumes.update(_runtime_volumes(entry, instance_id, image, job))
+
+    def create():
+        job.stage(75, "Waiting for port release")
+        _wait_for_port_release(port, job)
+        job.stage(80, "Starting container")
+        job.log(f"Starting container '{instance_id}' on port {port} ...")
+        return get_docker().containers.run(
+            image,
+            name=instance_id,
+            detach=True,
+            network_mode="host",
+            restart_policy={"Name": "on-failure", "MaximumRetryCount": 5},
+            environment=env,
+            volumes=volumes,
+            labels={
+                LABEL_MANAGED: "managed",
+                LABEL_ID: integration_id,
+                LABEL_INSTANCE: instance_id,
+                LABEL_ORDINAL: str(ordinal),
+                LABEL_NAME: name,
+                LABEL_SOURCE: source,
+                LABEL_PORT: str(port),
+                "uc.deployment.job": job.id,
+            },
+            **run_kwargs,
+        )
+    
+    def verify(container):
+        job.stage(90, "Verifying Docker and Integration API startup")
+        _verify_container_started(container, job, port)
+        probe = _verify_application(port, entry, job)
+        current["image_id"] = container.image.id
+        job.stage(95, "Validating Remote connectivity")
+        active = service.verify(baseline, job, expected_version=probe.get("driver_version"))
+        if probe["status"] == "auth_required":
+            if active:
+                job.log("Authenticated connection confirmed by an active Remote")
+            elif probe.get("protocol"):
+                job.log("WARNING: UC API recognized; authenticated request could not be verified")
+            elif previous:
+                raise RuntimeError("Protected WebSocket could not be verified by an active Remote; replacement refused")
+            else:
+                job.log("WARNING: WebSocket authentication required; complete registration and run Connection diagnostics")
+        current["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    deploy(journal_root=DEPLOYMENT_DIR, job=job, instance_id=instance_id,
+           previous=previous, existing=existing, paths=_deployment_paths(instance_id),
+           baseline=baseline, lookup=_container_for, prepare=prepare, create=create,
+           verify=verify, commit_record=lambda: record_integration(current),
+           restore_record=_restore_deployment_record, remote_verify=service.verify)
     record_event("install", instance_id, f"{label} started on port {port} ({source})")
-    if prev:
-        job.stage(95, "Refreshing Remote registrations")
-        refresh_remote_registrations(prev, load_state()["integrations"][instance_id], entry, job)
+    _request_snapshots("remotes", "overview")
     job.log("Done.")
 
 
@@ -2180,7 +2227,8 @@ def do_reconfigure(rec: dict[str, Any], port: int, extra_env: dict[str, str], jo
         job.stage(20, "Reconfiguring runtime")
         integration_id = rec.get("integration_id", rec["id"])
         entry = resolve_integration_entry(integration_id) or entry_from_record(rec)
-        image = rec.get("image") or image_from_repo(rec.get("repository", ""))
+        existing = _container_for(rec["instance_id"])
+        image = (existing.image.id if existing and existing.image else rec.get("image_id")) or rec.get("image") or image_from_repo(rec.get("repository", ""))
         source = rec.get("source", "ghcr")
         entrypoint = rec.get("entrypoint") or None
         version = rec.get("version", "latest")
@@ -2966,7 +3014,9 @@ class AutoUpdateBody(BaseModel):
 
 
 @app.post("/api/instances/{instance_id}/auto-update", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_auto_update(instance_id: str, body: AutoUpdateBody) -> dict[str, Any]:
+    _ensure_instance_idle(instance_id)
     state = load_state()
     rec = state["integrations"].get(instance_id)
     if rec is None:
@@ -3006,9 +3056,7 @@ def _lifecycle(instance_id: str, action: str) -> dict[str, str]:
     c = _container_for(instance_id)
     if c is None:
         raise HTTPException(404, "Container not found")
-    with _jobs_lock:
-        if any(j.integration_id == instance_id and j.status == "running" for j in JOBS.values()):
-            raise HTTPException(409, "Instance operation in progress")
+    _ensure_instance_idle(instance_id)
     getattr(c, action)()
     _request_snapshots("runtime", "stats", "overview")
     record_event("lifecycle", instance_id, f"{action} requested")
@@ -3033,9 +3081,7 @@ def api_restart(instance_id: str):
 @app.delete("/api/instances/{instance_id}", dependencies=[Depends(require_token)])
 @serialize_allocation
 def api_remove(instance_id: str, purge: bool = False):
-    with _jobs_lock:
-        if any(j.integration_id == instance_id and j.status == "running" for j in JOBS.values()):
-            raise HTTPException(409, "Instance operation in progress")
+    _ensure_instance_idle(instance_id)
     rec = load_state()["integrations"].get(instance_id, {})
     integration_id = rec.get("integration_id", instance_id)
     if docker_available():
@@ -3559,7 +3605,9 @@ def _collect_remotes_drivers(rid: str) -> Any:
 
 
 @app.post("/api/remotes/{rid}/register", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
+    _ensure_instance_idle(body.integration_id)
     remote = _get_remote_or_404(rid)
     rec = load_state()["integrations"].get(body.integration_id)
     if rec is None:
@@ -3691,7 +3739,11 @@ def api_remotes_register(rid: str, body: RegisterBody) -> dict[str, Any]:
 
 
 @app.delete("/api/remotes/{rid}/drivers/{driver_id}", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_remotes_unregister(rid: str, driver_id: str) -> dict[str, str]:
+    for iid, rec in load_state()["integrations"].items():
+        if rec.get("driver_id") == driver_id:
+            _ensure_instance_idle(iid)
     remote = _get_remote_or_404(rid)
     try:
         r = remote_request(remote, "DELETE", f"/intg/drivers/{driver_id}", timeout=15.0)
@@ -3761,7 +3813,9 @@ def api_integration_setup_metadata(rid: str, instance_id: str):
 
 
 @app.post("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_integration_setup_start(rid: str, instance_id: str, body: IntegrationSetupStartBody):
+    _ensure_instance_idle(instance_id)
     remote, rec, driver_id = _integration_setup_target(rid, instance_id)
     _integration_setup_metadata(remote, rec, driver_id)
     data = _integration_setup_request(remote, "POST", "/intg/setup", {
@@ -3783,7 +3837,9 @@ def api_integration_setup_status(rid: str, instance_id: str):
 
 
 @app.put("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_integration_setup_input(rid: str, instance_id: str, body: IntegrationSetupInputBody):
+    _ensure_instance_idle(instance_id)
     remote, rec, driver_id = _integration_setup_target(rid, instance_id)
     if (body.input_values is None) == (body.confirm is None):
         raise HTTPException(400, "Provide exactly one setup action")
@@ -3805,11 +3861,76 @@ def api_integration_setup_keepalive(rid: str, instance_id: str):
 
 
 @app.delete("/api/remotes/{rid}/instances/{instance_id}/setup", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_integration_setup_abort(rid: str, instance_id: str):
+    _ensure_instance_idle(instance_id)
     remote, rec, driver_id = _integration_setup_target(rid, instance_id)
     _integration_setup_metadata(remote, rec, driver_id)
     _integration_setup_request(remote, "DELETE", "/intg/setup/" + urllib.parse.quote(driver_id, safe=""), missing_ok=True)
     return _integration_setup_response({"ok": True})
+
+
+def _recover_deployment(journal, job):
+    return recover(journal, _deployment_paths(journal.data["instance_id"]), _container_for,
+                   _restore_deployment_record, _connectivity_service().verify, job)
+
+
+@app.get("/api/instances/{instance_id}/connectivity", dependencies=[Depends(require_token)])
+def api_instance_connectivity(instance_id: str):
+    rec = load_state()["integrations"].get(instance_id)
+    pending = _deployment_pending(instance_id)
+    if not rec and not pending:
+        raise HTTPException(404, "Instance is not installed")
+    with _jobs_lock:
+        busy = any(j.integration_id == instance_id and j.status == "running" for j in JOBS.values())
+    result = {"instance_id": instance_id, "checked_at": datetime.now(timezone.utc).isoformat(),
+              "busy": busy, "recovery_pending": bool(pending),
+              "recovery": [{"id": j.directory.name, "phase": j.data["phase"]} for j in pending],
+              "remotes": []}
+    if busy:
+        result.update({k: connectivity_result("pending", "Deployment in progress") for k in ("container", "tcp", "websocket")})
+        return _integration_setup_response(result)
+    if not rec:
+        rec = pending[0].data.get("previous") or {}
+    try:
+        container = _container_for(instance_id)
+        if container is None:
+            result["container"] = connectivity_result("error", "Container missing")
+        else:
+            container.reload()
+            result["container"] = connectivity_result(
+                "ok" if container.status == "running" else "error",
+                str(container.status), restart_count=container.attrs.get("RestartCount", 0))
+    except Exception as exc:
+        result["container"] = connectivity_result("unknown", f"Docker query failed ({type(exc).__name__})")
+    port = rec.get("port")
+    result["tcp"] = tcp_probe(port) if port and result["container"]["status"] == "ok" else connectivity_result("unknown", "No running container to probe")
+    result["websocket"] = websocket_probe(port, _runtime_ws_path(entry_from_record(rec))) if result["tcp"]["status"] == "ok" else connectivity_result("unknown", "TCP listener is unavailable")
+    if rec.get("driver_id"):
+        result["remotes"] = _connectivity_service().inspect(rec)
+    return _integration_setup_response(result)
+
+
+@app.post("/api/instances/{instance_id}/deployment-recovery", dependencies=[Depends(require_token)])
+@serialize_allocation
+def api_deployment_recovery(instance_id: str):
+    with _jobs_lock:
+        if any(j.integration_id == instance_id and j.status == "running" for j in JOBS.values()):
+            raise HTTPException(409, "Instance operation in progress")
+    pending = _deployment_pending(instance_id)
+    if not pending:
+        return {"recovered": [], "pending": False}
+    job = Job("deployment-recovery", instance_id)
+    recovered = []
+    for journal in pending:
+        try:
+            recovered.append(_recover_deployment(journal, job))
+        except Exception as exc:
+            record_event("error", instance_id, f"Deployment recovery failed ({type(exc).__name__})")
+            raise HTTPException(409, f"Recovery incomplete: {type(exc).__name__}; original journal retained")
+    record_event("state", instance_id, "Deployment recovery completed")
+    _request_snapshots("runtime", "stats", "remotes", "updates", "overview")
+    return {"recovered": recovered, "pending": False}
 
 
 # ---- comprehensive health overview ------------------------------------------
@@ -4100,7 +4221,9 @@ def api_service_restart() -> dict[str, Any]:
 
 
 @app.put("/api/instances/{instance_id}/update-policy", dependencies=[Depends(require_token)])
+@serialize_allocation
 def api_update_policy(instance_id: str, body: UpdatePolicyBody) -> dict[str, Any]:
+    _ensure_instance_idle(instance_id)
     if body.mode not in {"off", "notify", "stable", "prerelease", "scheduled"}:
         raise HTTPException(400, "Invalid update policy")
     if body.mode == "scheduled" and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d", body.maintenance_window.strip()):
@@ -4843,9 +4966,16 @@ def index():
 def _startup_reconcile():
     try:
         with _allocation_lock:
+            for journal in journals(DEPLOYMENT_DIR):
+                iid = journal.data["instance_id"]
+                try:
+                    _recover_deployment(journal, Job("deployment-recovery", iid))
+                    record_event("state", iid, "Recovered interrupted deployment at startup")
+                except Exception as exc:
+                    record_event("error", iid, f"Deployment recovery incomplete ({type(exc).__name__}); retry from diagnostics")
             reconcile_state()
-    except Exception:
-        pass
+    except Exception as exc:
+        record_event("error", None, f"Startup recovery failed ({type(exc).__name__})")
 
 if os.environ.get("UC_INSTALLER_DISABLE_BACKGROUND") != "1":
     registry_commit()

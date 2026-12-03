@@ -15,7 +15,7 @@ jobs:
         python: ['3.11', '3.13']
     env:
       UC_INSTALLER_DISABLE_BACKGROUND: '1'
-      UC_INSTALLER_DATA: ${{ runner.temp }}/uc-installer-test
+      UC_INSTALLER_DATA: /tmp/uc-installer-test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
